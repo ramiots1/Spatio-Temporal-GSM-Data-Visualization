@@ -107,7 +107,7 @@ def page(w: str, p: list, page_current: int, page_size: int) -> list[dict]:
 
 
 # ----------------------------------------------------------------------------- figures
-INK, MUTED, GRID = "#1f2937", "#6b7280", "#e5e7eb"
+INK, MUTED, GRID = "#e5e5e5", "#9a9a9a", "#2a2a2a"
 
 
 def hist_figure(hist: pd.DataFrame) -> dict:
@@ -119,14 +119,14 @@ def hist_figure(hist: pd.DataFrame) -> dict:
     from dashboard import viz
     mid_log = (hist.b + 0.5) / bins                                             # bars live on a linear log10 axis
     classes = np.searchsorted(C.DURATION_CLASS_EDGES_S, 10 ** mid_log)
-    bar_color = ["#254bb2" if i % 2 == 0 else "#7ca2f6" for i in classes]       # alternate shade per duration class
+    bar_color = ["#6ea8fe" if i % 2 == 0 else "#3d6db3" for i in classes]       # alternate shade per duration class
     ticks = [1, 10, 60, 300, 1800, 7200, 86400]
     shapes = [{"type": "line", "xref": "x", "yref": "paper", "x0": np.log10(e), "x1": np.log10(e), "y0": 0, "y1": 1,
-               "line": {"color": "#9ca3af", "width": 1, "dash": "dot"}} for e in C.DURATION_CLASS_EDGES_S]
+               "line": {"color": "#6b6b6b", "width": 1, "dash": "dot"}} for e in C.DURATION_CLASS_EDGES_S]
     return {"data": [{"type": "bar", "x": mid_log.tolist(), "y": hist.n.tolist(), "width": 0.92 / bins, "marker": {"color": bar_color},
                       "hovertext": [f"{viz.fmt_duration(a)} to {viz.fmt_duration(b)}<br><b>{int(n):,}</b> events" for a, b, n in zip(lo, hi, hist.n)],
                       "hoverinfo": "text"}],
-            "layout": {"height": 215, "margin": {"l": 48, "r": 10, "t": 8, "b": 40}, "paper_bgcolor": "white", "plot_bgcolor": "white", "bargap": 0.05,
+            "layout": {"height": 215, "margin": {"l": 48, "r": 10, "t": 8, "b": 40}, "paper_bgcolor": "rgba(0,0,0,0)", "plot_bgcolor": "rgba(0,0,0,0)", "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}}, "bargap": 0.05,
                        "xaxis": {"title": {"text": "duration (log scale; dotted lines = duration-class edges)", "font": {"size": 11, "color": MUTED}},
                                  "tickvals": [float(np.log10(t)) for t in ticks], "ticktext": ["1 s", "10 s", "1 min", "5 min", "30 min", "2 h", "1 d"],
                                  "tickfont": {"size": 10, "color": MUTED}, "showgrid": False, "fixedrange": True,
@@ -142,7 +142,7 @@ def seg_figure(seg: dict) -> dict:
     return {"data": [{"type": "bar", "orientation": "h", "y": names, "x": n, "marker": {"color": [SEG_COLORS[s] for s in names]},
                       "text": [f"{v:,} ({v / tot:.0%})" for v in n], "textposition": "outside", "cliponaxis": False,
                       "hovertext": [f"<b>{s}</b>: {v:,} events ({v / tot:.1%})<br>{SEG_TEXT[s]}" for s, v in zip(names, n)], "hoverinfo": "text"}],
-            "layout": {"height": 215, "margin": {"l": 100, "r": 80, "t": 8, "b": 28}, "paper_bgcolor": "white", "plot_bgcolor": "white",
+            "layout": {"height": 215, "margin": {"l": 100, "r": 80, "t": 8, "b": 28}, "paper_bgcolor": "rgba(0,0,0,0)", "plot_bgcolor": "rgba(0,0,0,0)", "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}},
                        "xaxis": {"gridcolor": GRID, "tickfont": {"size": 10, "color": MUTED}, "fixedrange": True, "tickformat": ",.0f"},
                        "yaxis": {"autorange": "reversed", "tickfont": {"size": 11}, "fixedrange": True}, "font": {"color": INK}}}
 

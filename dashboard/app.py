@@ -22,7 +22,9 @@ from dashboard.query import DUR, SEG, WEEKDAYS, Cube, Layers, class_lookup, conf
 from src import config as C  # noqa: E402
 
 P = C.PROCESSED_DIR
-EDGE_KM = {5: "8.5 km", 7: "1.2 km", 9: "174 m"}
+EDGE_KM = {5: "8.5 km", 6: "3.2 km", 7: "1.2 km", 8: "461 m", 9: "174 m"}
+RES = C.CELL_RESOLUTIONS
+FILTER_MAX_RES = 7                         # per-hour / per-class cell data exist at r7 (and its parents r6, r5)
 CELL_COLS = ["h3", "h3_int", "lat", "lon", "event_count", "outage_minutes", "median_duration_s", "p90_duration_s",
              "distinct_active_days", "first_seen", "last_seen", "anomaly_share", "end_fallback_share",
              "confidence", "n_hotspot_events"]
@@ -33,7 +35,7 @@ def load():
     daily = pd.read_parquet(P / "daily.parquet")
     hot = pd.read_parquet(P / "hotspots.parquet")
     data, breaks = {}, {}
-    for r in C.H3_RESOLUTIONS:
+    for r in RES:
         df = pd.read_parquet(P / f"cells_r{r}.parquet", columns=CELL_COLS)
         df = df[df.event_count > 0].copy()                       # hotspot-only cells are drawn as hotspot markers
         df["mean_s"] = df.outage_minutes * 60.0 / df.event_count
@@ -50,7 +52,7 @@ DAILY, HOT, DATA, BREAKS = load()
 CUBE = Cube()
 CUBE.attach(DATA)
 LAYERS = Layers(CUBE)
-COORD_DECIMALS = {5: 3, 7: 3, 9: 4}        # outline precision (r9 edge ~174 m, 4 decimals ~ 11 m)
+COORD_DECIMALS = {5: 3, 6: 3, 7: 3, 8: 4, 9: 4}   # outline precision (r9 edge ~174 m, 4 decimals ~ 11 m)
 
 
 def _feature(h_str: str, h_int: int, res: int) -> dict:
@@ -91,7 +93,7 @@ def _warm():
     CUBE._load_ch()                        # cell x hour x class table for the filtered map (~1.5 s)
     LAYERS.seg()
     LAYERS.ano()
-    for r in (5, 7, 9):                    # in the background while the first page loads (r9 takes ~8 s)
+    for r in RES:                          # in the background while the first page loads (r9 takes ~8 s)
         prepare(r)
 
 
@@ -182,19 +184,19 @@ def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on:
     """-> (figure, resolution drawn, n cells drawn, note, class breaks, extras). Only cells in view are sent for r7/r9;
     if the view holds more than DASH_MAX_CELLS hexagons a coarser resolution is drawn instead."""
     note = ""
-    if view[0] != "all" and res > 7:
-        res, note = 7, " · r9 needs per-cell hourly data that is not precomputed: showing r7 for the selection"
+    if view[0] != "all" and res > FILTER_MAX_RES:
+        res, note = FILTER_MAX_RES, f" · filtered views go down to r{FILTER_MAX_RES} (per-hour cell data are precomputed at r7): showing r7"
     while True:
         tbl, breaks, extra = view_table(view, res)
-        if bounds is not None and res != min(C.H3_RESOLUTIONS):
+        if bounds is not None and res != min(RES):
             x0, y0, x1, y1 = viz.pad_bounds(bounds)
             sub = tbl[(tbl.lon >= x0) & (tbl.lon <= x1) & (tbl.lat >= y0) & (tbl.lat <= y1)]
         else:
             sub = tbl
-        if len(sub) <= C.DASH_MAX_CELLS or res == min(C.H3_RESOLUTIONS):
+        if len(sub) <= C.DASH_MAX_CELLS or res == min(RES):
             break
         note = f" · r{res} would need {len(sub):,} hexagons here, showing a coarser resolution: zoom in for r{res}"
-        res = {9: 7, 7: 5}[res]
+        res = max(r for r in RES if r < res)
     if view[0] == "all":
         sub = DATA[res].loc[sub.index]                              # same rows, now with feat / hov columns
     cmp_ = view[0] == "cmp"
@@ -209,21 +211,21 @@ def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on:
             "type": "choroplethmap", "name": grp, "showscale": False, "zmin": 0, "zmax": 7 if cmp_ else 9, "colorscale": colorscale,
             "geojson": {"type": "FeatureCollection", "features": part.feat.tolist()},
             "locations": part.h3.tolist(), "z": part.z.round(1).tolist(),
-            "marker": {"opacity": opac[grp], "line": {"width": 0.4, "color": "white"}},
+            "marker": {"opacity": opac[grp], "line": {"width": 0.6, "color": "#101010"}},
             "customdata": part.hov.tolist(), "hovertemplate": hover_template(res, view[0])})
     data += extra_traces or []
     if len(HOT):
         data.append({
             "type": "scattermap", "name": "hotspot", "mode": "markers", "lon": HOT.lon.tolist(), "lat": HOT.lat.tolist(),
             "customdata": [[lo, la, int(n), int(d), float(sh)] for lo, la, n, d, sh in zip(HOT.lon, HOT.lat, HOT.n_events, HOT.n_days, HOT.stuck_share)],
-            "marker": {"size": 9, "color": "#222"}, "hovertemplate": "%{text}<br><i>click to inspect</i><extra></extra>",
+            "marker": {"size": 10, "color": "#ffffff"}, "hovertemplate": "%{text}<br><i>click to inspect</i><extra></extra>",
             "text": [f"<b>Repeated-coordinate hotspot</b> (depot / stuck GPS)<br>{n:,} events excluded from cell counts · "
                      f"seen on {d} days · {s:.0%} with start = end" for n, d, s in zip(HOT.n_events, HOT.n_days, HOT.stuck_share)]})
     lat, lon, zoom = C.DASH_INIT_VIEW
     fig = {"data": data, "layout": {
         "map": {"style": C.DASH_BASEMAP, "center": {"lat": lat, "lon": lon}, "zoom": zoom},
         "margin": {"l": 0, "r": 0, "t": 0, "b": 0}, "showlegend": False, "uirevision": "keep-view",
-        "hoverlabel": {"bgcolor": "white", "font": {"size": 12}, "align": "left"}}}
+        "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}, "align": "left"}}}
     drawn = int((~((sub.grp == "sparse") & (not show_sparse))).sum()) if not cmp_ else len(sub)
     return fig, res, (drawn if hex_on else 0), note, breaks, extra
 
@@ -259,7 +261,7 @@ def layer_legend(info: dict) -> list:
             for f, c in viz.FLAG_COLORS.items():
                 if not i["counts"].get(f):
                     continue
-                out.append(html.Div([html.Span(className="d", style={"background": c, "border": "1px solid #9ca3af"}), html.Span(f"{f}: {i['counts'].get(f, 0):,}")], className="unk"))
+                out.append(html.Div([html.Span(className="d", style={"background": c, "border": "1px solid #555"}), html.Span(f"{f}: {i['counts'].get(f, 0):,}")], className="unk"))
             out.append(html.Div("rules with no located event in view are not listed", className="ybrk"))
             out.append(html.Div(f"{i['n']:,} located in view" + (f", {i['shown']:,} drawn" if i["shown"] < i["n"] else ""), className="ybrk"))
     return out
@@ -357,8 +359,8 @@ def notes(t: dict, who: str = "") -> html.Div:
         html.Div([html.B(f"{unloc:,.0f} events ({unloc / max(n_ev, 1):.2%}) have no location and are not on the map{who}."),
                   f" Over the whole history a further {n_end:,.0f} events ({n_end / N:.1%}) have no start coordinate and are drawn at their end point."],
                  className="warn"),
-        html.Div("Colour = event count (lightness) × mean outage duration (blue short → orange long), both on log scales. "
-                 "Hexagons with few active days are faded; areas without a hexagon have no logged events: unknown, not healthy."),
+        html.Div("Colour = event count (brightness: brighter = more events) × mean outage duration (blue short → grey → amber long), both on log "
+                 "scales. Hexagons with few active days are faded; areas without a hexagon have no logged events: unknown, not healthy."),
     ], className="notes")
 
 
@@ -480,113 +482,141 @@ def describe_range(rng) -> str:
 
 
 # ----------------------------------------------------------------------------- layout
-app = Dash(__name__, title="GSM dead zones · HAICK 2026")
+app = Dash(__name__, title="GSM Dead-Zone Explorer · HAICK 2026")
 
 
 def _graph(id_, h, **kw):
     return dcc.Graph(id=id_, style={"height": f"{h}px"}, config={"displaylogo": False, "displayModeBar": False, **kw}, figure={"data": [], "layout": {}})
 
 
+def pills(id_, options, value, multi=False, **kw):
+    """Checklist / RadioItems rendered as rounded toggle pills (see .pills in assets/style.css)."""
+    comp = dcc.Checklist if multi else dcc.RadioItems
+    return comp(id=id_, options=options, value=value, inline=True, className="pills", **kw)
+
+
+def card(children, cls="", **kw):
+    return html.Div(children, className=f"card {cls}".strip(), **kw)
+
+
+def card_head(title, *right, sub=None):
+    return html.Div([html.Div([html.H3(title), html.Div(sub, className="hint") if sub else None], className="ch-l"),
+                     html.Div(list(right), className="ch-r")], className="card-head")
+
+
+_have, _total = int(DAILY.has_file.sum()), len(DAILY)
+
 app.layout = html.Div([
-    html.Div([html.B("Only <30% signal events are logged. "),
-              "Empty areas are ", html.B("UNKNOWN"), " (good coverage or no traffic), not healthy."], className="banner"),
+    html.Div([html.Span("●", className="dot"), html.B("Only <30% signal events are logged."),
+              html.Span(" Empty map areas are "), html.B("UNKNOWN"), html.Span(" (good coverage or no traffic), never \"healthy\".")],
+             className="topstripe"),
     html.Div([
-        html.H1("GSM dead-zone explorer"),
-        html.Div("Event-triggered fleet telemetry, March 2023 – March 2024 (Oct–Nov 2023 not recorded)", className="sub"),
+        # ---- header
+        html.Div([
+            html.Div([
+                html.Div(className="logo"),
+                html.Div([html.H1("GSM Dead-Zone Explorer"),
+                          html.Div("HAICK 2026 · spatio-temporal analysis of fleet GSM signal drops · Algeria, March 2023 – March 2024", className="sub")]),
+            ], className="brand"),
+            html.Div([html.Span(f"{_have} / {_total} days with data", className="pill-static"),
+                      html.Span("Oct–Nov 2023 not recorded", className="pill-static warn")], className="hdr-r"),
+        ], className="header"),
         html.Div(id="kpis"),
-        # ---- filter bar
-        html.Div([
-            html.Div([html.B("View: "), dcc.RadioItems(id="vmode", value="explore", inline=True, options=[
-                {"label": " Explore", "value": "explore"}, {"label": " Compare two periods", "value": "compare"}])], className="grp"),
-            html.Div(id="chips", className="chips"),
-            html.Button("Clear time range", id="clear-rng", n_clicks=0, className="btn"),
-            html.Button("Clear hours", id="clear-hw", n_clicks=0, className="btn"),
-        ], className="filterbar"),
-        html.Div([
-            html.Span([html.B("Period A "), tip("Reference period. Both periods use the weekday-hour selection below if one is set.")]),
-            dcc.DatePickerRange(id="pa", start_date=C.CMP_DEFAULT_A[0], end_date=C.CMP_DEFAULT_A[1], min_date_allowed=CUBE.origin.date(),
-                                max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
-            html.Button("A ← brushed range", id="set-a", n_clicks=0, className="btn a"),
-            html.Span([html.B("Period B "), tip("Period compared with A.")], style={"marginLeft": "18px"}),
-            dcc.DatePickerRange(id="pb", start_date=C.CMP_DEFAULT_B[0], end_date=C.CMP_DEFAULT_B[1], min_date_allowed=CUBE.origin.date(),
-                                max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
-            html.Button("B ← brushed range", id="set-b", n_clicks=0, className="btn b"),
-            html.Span([html.B("Map = change of SHARE of each period's events "), tip(CMP_TIP)], style={"marginLeft": "18px"}),
-        ], id="cmpbox", className="cmpbox", style={"display": "none"}),
-        html.Div([
-            html.Div([html.B("Layers  "), dcc.Checklist(id="layers", inline=True, value=["hex"], options=[
-                {"label": " Hexagons", "value": "hex"}, {"label": " Long mobile segments (lines)", "value": "seg"},
-                {"label": " Anomaly points", "value": "ano"}])], className="grp"),
-            html.Div([html.B("Segment class  "), dcc.Checklist(id="f-seg", inline=True, value=list(SEG), options=[
-                {"label": " " + SEG_LABELS[c], "value": c} for c in SEG])], className="grp"),
-            html.Div([html.B("Duration class  "), dcc.Checklist(id="f-dur", inline=True, value=list(DUR), options=[
-                {"label": " " + c, "value": c} for c in DUR])], className="grp"),
-            html.Div(dcc.Checklist(id="f-opt", inline=True, value=["sparse"], options=[
-                {"label": " Hide anomalous", "value": "hide"}, {"label": " Show sparse cells", "value": "sparse"}]), className="grp"),
-            tip("Class filters apply to the hexagons, the lines, the inspector and the event table. KPIs, the timelines and the calendar always "
-                "count every class; the stationary-vs-mobile chart shows all classes by definition."),
-        ], className="layerbar"),
-        html.Div([
-            dcc.RadioItems(id="res", value="auto", inline=True, options=[
-                {"label": " Auto (by zoom)", "value": "auto"},
-                {"label": f" r5 · {EDGE_KM[5]}", "value": "5"},
-                {"label": f" r7 · {EDGE_KM[7]}", "value": "7"},
-                {"label": f" r9 · {EDGE_KM[9]}", "value": "9"}]),
-            html.Span(id="status", className="status")], className="controls"),
-        html.Div([dcc.Graph(id="map", style={"height": "58vh"}, config={"scrollZoom": True, "displaylogo": False}),
-                  html.Div(id="legend")], className="mapbox"),
-        html.Div(id="notes"),
+        # ---- selection bar
+        card([
+            html.Div([
+                pills("vmode", [{"label": "Explore", "value": "explore"}, {"label": "Compare two periods", "value": "compare"}], "explore"),
+                html.Div(id="chips", className="chips"),
+                html.Button("Clear time range", id="clear-rng", n_clicks=0, className="btn"),
+                html.Button("Clear hours", id="clear-hw", n_clicks=0, className="btn"),
+            ], className="row"),
+            html.Div([
+                html.Span([html.Span("A", className="tag a"), "Period A", tip("Reference period. Both periods use the weekday-hour selection if one is set.")], className="lbl"),
+                dcc.DatePickerRange(id="pa", start_date=C.CMP_DEFAULT_A[0], end_date=C.CMP_DEFAULT_A[1], min_date_allowed=CUBE.origin.date(),
+                                    max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
+                html.Button("← brushed range", id="set-a", n_clicks=0, className="btn a"),
+                html.Span([html.Span("B", className="tag b"), "Period B", tip("Period compared with A.")], className="lbl"),
+                dcc.DatePickerRange(id="pb", start_date=C.CMP_DEFAULT_B[0], end_date=C.CMP_DEFAULT_B[1], min_date_allowed=CUBE.origin.date(),
+                                    max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
+                html.Button("← brushed range", id="set-b", n_clicks=0, className="btn b"),
+                html.Span(["Map = change of SHARE of each period's events", tip(CMP_TIP)], className="lbl muted"),
+            ], id="cmpbox", className="row cmpbox", style={"display": "none"}),
+        ], "selbar"),
+        # ---- map
+        card([
+            html.Div([
+                html.Div([html.Span("Layers", className="lbl"), pills("layers", [
+                    {"label": "Hexagons", "value": "hex"}, {"label": "Long mobile segments", "value": "seg"},
+                    {"label": "Anomaly points", "value": "ano"}], ["hex"], multi=True)], className="grp"),
+                html.Div([html.Span("Resolution", className="lbl"), pills("res", [{"label": "Auto", "value": "auto"}] + [
+                    {"label": f"r{r} · {EDGE_KM[r]}", "value": str(r)} for r in RES], "auto"),
+                    tip(f"Auto keeps hexagons about {C.DASH_MIN_HEX_PX}-37 px wide on screen: zooming in switches to a finer H3 resolution "
+                        "instead of blowing the same hexagons up.")], className="grp"),
+            ], className="row"),
+            html.Div([
+                html.Div([html.Span("Segment class", className="lbl"), pills("f-seg", [{"label": SEG_LABELS[c], "value": c} for c in SEG], list(SEG), multi=True)], className="grp"),
+                html.Div([html.Span("Duration", className="lbl"), pills("f-dur", [{"label": c, "value": c} for c in DUR], list(DUR), multi=True)], className="grp"),
+                html.Div([pills("f-opt", [{"label": "Hide anomalous", "value": "hide"}, {"label": "Show sparse cells", "value": "sparse"}], ["sparse"], multi=True),
+                          tip("Class filters apply to the hexagons, the lines, the inspector and the event table. KPIs, timelines and the calendar always "
+                              "count every class; the stationary-vs-mobile chart shows all classes by definition.")], className="grp"),
+            ], className="row"),
+            html.Div([dcc.Graph(id="map", style={"height": "64vh"}, config={"scrollZoom": True, "displaylogo": False}),
+                      html.Div(id="legend"), html.Div(id="status", className="status")], className="mapbox"),
+            html.Div(id="notes"),
+        ], "mapcard"),
         # ---- inspector
-        html.Div([
-            html.Div([html.H3("Inspector"), html.Span("Click a hexagon (or a black depot dot) on the map. It follows the time range, hours and class filters above.", className="hint")], className="hrow"),
-            dcc.Loading(html.Div(id="insp-body", children=html.Div("Nothing selected yet.", className="hint")), type="dot"),
+        card([
+            card_head("Inspector", sub="Click a hexagon (or a depot dot) on the map. Follows the time range, hours and class filters."),
+            dcc.Loading(html.Div(id="insp-body", children=html.Div("Nothing selected yet.", className="empty")), type="dot", color="#9aa4b2"),
             html.Div([
                 html.Div(id="insp-table-title", className="cap"),
-                dash_table.DataTable(id="insp-table", page_action="custom", page_current=0, page_size=C.INSPECTOR_PAGE_SIZE, page_count=1, data=[],
-                                     columns=[{"name": n, "id": i} for i, n in zip(inspector.COLS, ["event", "start", "duration", "segment class", "duration class",
-                                                                                                 "start→end (m)", "speed km/h", "position from", "anomaly flags"])],
-                                     style_table={"overflowX": "auto"}, style_cell={"fontSize": "12px", "padding": "4px 8px", "textAlign": "left", "whiteSpace": "nowrap",
-                                                                                    "maxWidth": "260px", "overflow": "hidden", "textOverflow": "ellipsis"},
-                                     style_header={"fontWeight": "650", "background": "#f3f4f6"}, style_data_conditional=[
-                                         {"if": {"filter_query": '{segment_class} = "anomalous"'}, "color": "#9a3b00"}]),
+                dash_table.DataTable(
+                    id="insp-table", page_action="custom", page_current=0, page_size=C.INSPECTOR_PAGE_SIZE, page_count=1, data=[],
+                    columns=[{"name": n, "id": i} for i, n in zip(inspector.COLS, ["event", "start", "duration", "segment class", "duration class",
+                                                                                 "start→end (m)", "speed km/h", "position from", "anomaly flags"])],
+                    style_as_list_view=True, style_table={"overflowX": "auto", "borderRadius": "10px"},
+                    style_cell={"fontSize": "12px", "padding": "7px 10px", "textAlign": "left", "whiteSpace": "nowrap", "maxWidth": "260px",
+                                "overflow": "hidden", "textOverflow": "ellipsis", "backgroundColor": "#1b1b1b", "color": "#d4d4d4",
+                                "border": "none", "borderBottom": "1px solid #2a2a2a", "fontFamily": "inherit"},
+                    style_header={"fontWeight": "600", "backgroundColor": "#232323", "color": "#a3a3a3", "borderBottom": "1px solid #333",
+                                  "textTransform": "uppercase", "fontSize": "11px", "letterSpacing": ".04em"},
+                    style_data_conditional=[{"if": {"filter_query": '{segment_class} = "anomalous"'}, "color": "#ff8a70"},
+                                            {"if": {"row_index": "odd"}, "backgroundColor": "#1e1e1e"}]),
             ], id="insp-table-box", style={"display": "none"}),
-        ], className="panel", id="inspector"),
+        ], "", id="inspector"),
         dcc.Store(id="insp"),
         # ---- timelines
-        html.Div([
-            html.Div([html.H3("Timeline"), html.Span(id="tl-hint", className="hint")], className="hrow"),
+        card([
+            card_head("Timeline", html.Span(id="tl-hint", className="hint")),
             _graph("ov", 118),
             html.Div(id="dt-cap", className="cap"),
             _graph("dt", 300),
             html.Div([html.Span(className="key hatch"), "no data (no file: never zero)", html.Span(className="key wk"), "Fri/Sat (weekend: fewer vehicles)"],
                      className="keys"),
-        ], className="panel"),
-        html.Div([
-            html.Div([html.H3("Stationary vs mobile events"),
-                      dcc.RadioItems(id="cc-mode", value="share", inline=True, className="hm",
-                                     options=[{"label": " share of events", "value": "share"}, {"label": " event counts", "value": "count"}]),
+        ]),
+        card([
+            card_head("Stationary vs mobile events",
+                      pills("cc-mode", [{"label": "Share", "value": "share"}, {"label": "Counts", "value": "count"}], "share"),
                       tip("Stationary = start and end within 250 m (a vehicle that stayed in place); mobile = it moved. The share view removes fleet volume: "
-                          "a change here is a change in the kind of outage, not in how many vehicles were out. It follows the time range and hours selection.")], className="hrow"),
+                          "a change here is a change in the kind of outage, not in how many vehicles were out. Follows the time range and hours selection.")),
             _graph("cc", 260, displayModeBar=False),
-        ], className="panel"),
+        ]),
         # ---- calendar + heatmap
         html.Div([
-            html.Div([
-                html.Div([html.H3("Calendar"), dcc.Dropdown(id="cal-metric", value="ev", clearable=False, className="dd",
-                                                            options=[{"label": v, "value": k} for k, v in charts.CAL_METRICS.items()])], className="hrow"),
+            card([
+                card_head("Calendar", pills("cal-metric", [{"label": "Events", "value": "ev"}, {"label": "Outage min", "value": "out"},
+                                                           {"label": "Min / event", "value": "mean"}, {"label": "vs typical day", "value": "typ"}], "ev")),
                 _graph("cal", 218),
                 html.Div([html.Span(className="key grey"), "no data (no file for that day)"], className="keys"),
-            ], className="panel wide"),
-            html.Div([
-                html.Div([html.H3("Weekday × hour"),
-                          dcc.RadioItems(id="heat-mode", value="rate", inline=True, className="hm",
-                                         options=[{"label": " events / hour", "value": "rate"}, {"label": " share of weekday", "value": "share"}])], className="hrow"),
+            ]),
+            card([
+                card_head("Weekday × hour", pills("heat-mode", [{"label": "Events / hour", "value": "rate"}, {"label": "Share of weekday", "value": "share"}], "rate")),
                 _graph("hm", 218),
                 html.Div("Drag a box (or click) to select hours; hold shift to add.", className="keys"),
-            ], className="panel"),
+            ]),
         ], className="two"),
         html.Div("Analysis set: duplicates and repeated-coordinate hotspots excluded. Cell confidence uses distinct active days "
-                 "because events of one day are mostly one vehicle. See REPORT.md.", className="foot"),
+                 "because events of one day are mostly one vehicle. Method and numbers: REPORT.md.", className="foot"),
         dcc.Store(id="shown"),
         dcc.Store(id="sel", data={"rng": None, "hw": None, "n": 0}),
     ], className="wrap"),
@@ -709,11 +739,12 @@ def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_o
     layers = layers or []
     fl = parse_filters(f_seg, f_dur, f_opt)
     view = view_spec(vmode, sel, a0, a1, b0, b1, cls_key(fl))
-    want = viz.auto_resolution(zoom) if mode == "auto" else int(mode)
+    lat = (bounds[1] + bounds[3]) / 2 if bounds is not None else C.DASH_INIT_VIEW[0]
+    want = viz.auto_resolution(zoom, lat) if mode == "auto" else int(mode)
     if view[0] != "all":
-        want = min(want, 7)
+        want = min(want, FILTER_MAX_RES)
     hex_on = "hex" in layers
-    whole = want == min(C.H3_RESOLUTIONS)                            # r5: the whole country's hexagons are always drawn
+    whole = want == min(RES)                            # r5: the whole country's hexagons are always drawn
     view_dep = "seg" in layers or "ano" in layers                    # the lines / points depend on the visible area
     key = f"{want}:{mode}:{view}:{layers}:{fl}" + ("" if whole and not view_dep else f":{[round(b, 2) for b in bounds]}")
     if key == shown:
@@ -756,7 +787,7 @@ def _hot_box(h: pd.Series) -> html.Div:
         html.Div(f"This exact coordinate was logged {int(h.n_events):,} times on {int(h.n_days)} different days, and in {h.stuck_share:.1%} of them the start and end "
                  f"position are identical (median outage {viz.fmt_duration(h.median_duration_s)}). A real dead zone does not give the same coordinate "
                  "to the metre, with the vehicle not moving, on that many different days: this is a depot or a GPS that keeps reporting its last fix. "
-                 "These events are excluded from every count, colour and statistic of the hexagons and are shown as a black dot instead; do not read it as a dead zone.")],
+                 "These events are excluded from every count, colour and statistic of the hexagons and are shown as a white dot instead; do not read it as a dead zone.")],
         className="warn")
 
 

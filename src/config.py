@@ -60,9 +60,12 @@ SEGMENT_CLASSES = ("stationary", "mobile_brief", "mobile_long", "anomalous", "un
 CELL_DAILY_RES = 7                         # resolution of cell_daily_r7.parquet
 
 # --- Dashboard (dashboard/app.py) ------------------------------------------------
-DASH_BASEMAP = "carto-positron"            # no API key needed
+DASH_BASEMAP = "carto-darkmatter"          # no API key needed (dark UI)
 DASH_INIT_VIEW = (29.5, 2.5, 4.9)          # lat, lon, zoom: whole of Algeria
-DASH_AUTO_ZOOM = (5.8, 8.0)                # auto resolution: zoom < 5.8 -> r5, < 8.0 -> r7, else r9
+CELL_RESOLUTIONS = (5, 6, 7, 8, 9)         # cell tables for the map (r6/r8 derived from each event's r9 cell)
+H3_EDGE_M = {5: 8544, 6: 3229, 7: 1220, 8: 461, 9: 174}   # average H3 hexagon edge length (m)
+DASH_MIN_HEX_PX = 14                       # auto resolution: the finest one whose hexagons are still >= 14 px wide on screen,
+                                           # so hexagons keep a near-constant screen size (14-37 px) while zooming
 DASH_MAX_CELLS = 30_000                    # never draw more hexagons than this; fall back to a coarser resolution
 DASH_VIEW_PADDING = 0.15                   # fraction added around the visible bounds when filtering cells
 DASH_OPACITY = {"high": 0.88, "medium": 0.55, "sparse": 0.22}   # sparse cells are faded

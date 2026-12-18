@@ -71,7 +71,18 @@ def build_hourly(con, events, out) -> None:
 
 
 # --------------------------------------------------------------------------- 2. cells
-def build_cells(con, events, res: int, out) -> pd.DataFrame:
+def derived_res_view(con, events) -> str:
+    """events.parquet carries h3_r5/r7/r9. r6 and r8 are the parents of each event's r9 cell: a tiny (r9 -> r8, r6)
+    lookup joined on the fly. Returns the relation to read events from."""
+    r9 = con.execute(f"SELECT DISTINCT h3_r9 FROM {pq(events)} WHERE h3_r9 IS NOT NULL").df().h3_r9.to_numpy()
+    m = pd.DataFrame({"h3_r9": r9, "h3_r8": [h3i.cell_to_parent(int(c), 8) for c in r9],
+                      "h3_r6": [h3i.cell_to_parent(int(c), 6) for c in r9]})
+    con.register("r9_parents", m)
+    con.execute(f"CREATE OR REPLACE VIEW ev_res AS SELECT e.*, p.h3_r8, p.h3_r6 FROM {pq(events)} e LEFT JOIN r9_parents p ON e.h3_r9 = p.h3_r9")
+    return "ev_res"
+
+
+def build_cells(con, events, res: int, out, src: str | None = None) -> pd.DataFrame:
     col = f"h3_r{res}"
     seg = ",\n".join(f"count(*) FILTER (WHERE {a} AND segment_class='{c}') * 1.0 / nullif(count(*) FILTER (WHERE {a}),0) AS share_{c}"
                      for c in C.SEGMENT_CLASSES for a in ["NOT flag_hotspot"])
@@ -90,7 +101,7 @@ def build_cells(con, events, res: int, out) -> pd.DataFrame:
         {seg},
         count(*) FILTER (WHERE NOT flag_hotspot AND ({anomaly})) * 1.0 / nullif(count(*) FILTER (WHERE NOT flag_hotspot),0) AS anomaly_share,
         count(*) FILTER (WHERE NOT flag_hotspot AND loc_source='end') * 1.0 / nullif(count(*) FILTER (WHERE NOT flag_hotspot),0) AS end_fallback_share
-      FROM {pq(events)} WHERE NOT flag_duplicate AND {col} IS NOT NULL GROUP BY 1""").df()
+      FROM {src or pq(events)} WHERE NOT flag_duplicate AND {col} IS NOT NULL GROUP BY 1""").df()
     df["h3"] = [h3i.int_to_str(int(c)) if hasattr(h3i, "int_to_str") else format(int(c), "x") for c in df.h3_int]
     ll = np.array([h3i.cell_to_latlng(int(c)) for c in df.h3_int])
     df["lat"], df["lon"] = ll[:, 0], ll[:, 1]
@@ -255,7 +266,7 @@ def summarize(con, events, cells: dict, daily: pd.DataFrame) -> None:
     df7 = cells[C.CELL_DAILY_RES]
     print(f"\n{'=' * 78}\nSUMMARY\n{'=' * 78}")
     print(f"non-duplicate events: {n_nd:,} | analysis set (also minus hotspots): {n_an:,} | located: {n_loc:,}")
-    for f in ["hourly", "cells_r5", "cells_r7", "cells_r9", "daily", "cell_daily_r7", "segments", "timeline_hourly", "cell_hour_r7", "anomalies"]:
+    for f in ["hourly", *[f"cells_r{r}" for r in C.CELL_RESOLUTIONS], "daily", "cell_daily_r7", "segments", "timeline_hourly", "cell_hour_r7", "anomalies"]:
         p = P / f"{f}.parquet"
         rows = q(f"SELECT count(*) n FROM {pq(p)}").n[0]
         print(f"  {f + '.parquet':24s} {rows:>12,} rows  {p.stat().st_size / 1e6:8.1f} MB")
@@ -310,8 +321,10 @@ def main() -> None:
     lap = lambda m: print(f"{m} ({time.time() - t:.0f}s)", flush=True)
     build_hourly(con, ev, P / "hourly.parquet"); lap("hourly.parquet")
     cells = {}
-    for r in C.H3_RESOLUTIONS:
-        cells[r] = build_cells(con, ev, r, P / f"cells_r{r}.parquet"); lap(f"cells_r{r}.parquet")
+    src = derived_res_view(con, ev)
+    for r in C.CELL_RESOLUTIONS:
+        cells[r] = build_cells(con, ev, r, P / f"cells_r{r}.parquet", src if r not in C.H3_RESOLUTIONS else None)
+        lap(f"cells_r{r}.parquet")
     daily = build_daily(con, ev, P / "hourly.parquet", cal, P / "daily.parquet"); lap("daily.parquet")
     build_cell_daily(con, ev, P / "hourly.parquet", cal, P / "cell_daily_r7.parquet"); lap("cell_daily_r7.parquet")
     build_segments(con, ev, P / "segments.parquet"); lap("segments.parquet")

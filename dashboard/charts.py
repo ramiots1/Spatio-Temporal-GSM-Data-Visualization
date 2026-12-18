@@ -12,12 +12,13 @@ from dashboard import viz
 from dashboard.query import WEEKDAYS, Cube
 from src import config as C
 
-INK, MUTED, GRID = "#1f2937", "#6b7280", "#e5e7eb"
-EV_COLOR, EV_LIGHT = "#254bb2", "#9db4ec"          # events: dark = Sun-Thu, light = Fri/Sat (fewer vehicles)
-OUT_COLOR, OUT_LIGHT = "#c2571a", "#eeb48c"        # outage minutes
-SEL_FILL, SEL_LINE = "rgba(224,168,0,0.22)", "#b78600"
-CMP_COLORS = {"A": "#475569", "B": "#0e7490"}
-HATCH = {"shape": "/", "fgcolor": "#8b95a5", "bgcolor": "#f3f4f6", "size": 6, "solidity": 0.45}
+INK, MUTED, GRID = "#e5e5e5", "#9a9a9a", "#2a2a2a"
+BG = "rgba(0,0,0,0)"                               # figures sit on the card background
+EV_COLOR, EV_LIGHT = "#6ea8fe", "#34507c"          # events: bright = Sun-Thu, dim = Fri/Sat (fewer vehicles)
+OUT_COLOR, OUT_LIGHT = "#f0a35e", "#7a5232"        # outage minutes
+SEL_FILL, SEL_LINE = "rgba(245,184,61,0.14)", "#f5b83d"
+CMP_COLORS = {"A": "#cbd5e1", "B": "#22d3ee"}
+HATCH = {"shape": "/", "fgcolor": "#5e5e5e", "bgcolor": "#1c1c1c", "size": 6, "solidity": 0.4}
 WEEKEND = (4, 5)                                   # Friday, Saturday (Algeria)
 SUN_FIRST = [6, 0, 1, 2, 3, 4, 5]                  # heatmap / calendar row order
 
@@ -89,7 +90,7 @@ def _gap_notes(xs_mid: list[str], has: np.ndarray, min_len: int, yref: str) -> l
     notes = []
     for a, b in _runs(~has, min_len):
         notes.append({"xref": "x", "yref": yref, "x": xs_mid[(a + b) // 2], "y": 0.5, "text": "<b>no data</b>", "showarrow": False,
-                      "font": {"color": "#4b5563", "size": 12}, "bgcolor": "rgba(255,255,255,0.85)", "borderpad": 2})
+                      "font": {"color": "#d4d4d4", "size": 12}, "bgcolor": "rgba(23,23,23,0.85)", "borderpad": 3})
     return notes
 
 
@@ -122,9 +123,9 @@ def _axes_common():
 
 
 def _base_layout(height, uirev):
-    return {"height": height, "margin": {"l": 56, "r": 14, "t": 10, "b": 28}, "paper_bgcolor": "white", "plot_bgcolor": "white",
+    return {"height": height, "margin": {"l": 56, "r": 14, "t": 10, "b": 28}, "paper_bgcolor": BG, "plot_bgcolor": BG,
             "dragmode": "select", "selectdirection": "h", "clickmode": "event+select", "showlegend": False, "bargap": 0, "barmode": "overlay",
-            "uirevision": uirev, "hoverlabel": {"bgcolor": "white", "font": {"size": 12}}, "font": {"color": INK}}
+            "uirevision": uirev, "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}}, "font": {"color": INK}}
 
 
 # ----------------------------------------------------------------------------- timelines
@@ -252,9 +253,9 @@ def calendar(cube: Cube, rng, hw, cmp, metric: str, uirev) -> dict:
          "zmin": float(np.nanpercentile(z[has], 2)) if has.any() and np.isfinite(z[has]).any() else 0,
          "zmax": float(np.nanpercentile(z[has], 98)) if has.any() and np.isfinite(z[has]).any() else 1},
         {"type": "heatmap", "z": miss.tolist(), "hovertext": text, "hoverinfo": "text", "xgap": 2, "ygap": 2, "showscale": False,
-         "colorscale": [[0, "#c9ced6"], [1, "#c9ced6"]], "zmin": 0, "zmax": 1},
+         "colorscale": [[0, "#3a3a3a"], [1, "#3a3a3a"]], "zmin": 0, "zmax": 1},
         {"type": "heatmap", "z": dim.tolist(), "hoverinfo": "skip", "xgap": 2, "ygap": 2, "showscale": False,
-         "colorscale": [[0, "rgba(255,255,255,0.62)"], [1, "rgba(255,255,255,0.62)"]], "zmin": 0, "zmax": 1},
+         "colorscale": [[0, "rgba(27,27,27,0.7)"], [1, "rgba(27,27,27,0.7)"]], "zmin": 0, "zmax": 1},
     ]
     sel_idx = [] if rng is None else [i for i in range(cube.n_days) if rng[0] // 24 <= i < (rng[1] - 1) // 24 + 1]
     traces.append({"type": "scatter", "mode": "markers", "x": week.tolist(), "y": row_of.tolist(), "customdata": [d.strftime("%Y-%m-%d") for d in cube.dates],
@@ -262,15 +263,15 @@ def calendar(cube: Cube, rng, hw, cmp, metric: str, uirev) -> dict:
                    "hoverinfo": "skip", "showlegend": False, "selectedpoints": sel_idx or None})
     for a, b in _runs(~has, 7):                                             # "no data" labels on long gaps
         w_mid = float(np.mean(week[a:b + 1]))
-        notes.append({"x": w_mid, "y": 3, "xref": "x", "yref": "y", "text": "<b>no data</b>", "showarrow": False, "font": {"size": 12, "color": "#374151"}})
+        notes.append({"x": w_mid, "y": 3, "xref": "x", "yref": "y", "text": "<b>no data</b>", "showarrow": False, "font": {"size": 12, "color": "#d4d4d4"}})
     ticks, names = [], []
     for i, d in enumerate(cube.dates):
         if d.day == 1 or i == 0:
             ticks.append(int(week[i]))
             names.append(d.strftime("%b %Y") if (d.month in (1, 3) or i == 0) else d.strftime("%b"))
-    lay = {"height": 218, "margin": {"l": 36, "r": 10, "t": 30, "b": 4}, "paper_bgcolor": "white", "plot_bgcolor": "white", "showlegend": False,
+    lay = {"height": 218, "margin": {"l": 36, "r": 10, "t": 30, "b": 4}, "paper_bgcolor": BG, "plot_bgcolor": BG, "showlegend": False,
            "dragmode": "select", "clickmode": "event+select", "uirevision": uirev, "shapes": shapes, "annotations": notes,
-           "hoverlabel": {"bgcolor": "white", "font": {"size": 12}}, "font": {"color": INK},
+           "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}}, "font": {"color": INK},
            "xaxis": {"side": "top", "tickvals": ticks, "ticktext": names, "showgrid": False, "zeroline": False, "fixedrange": True,
                      "tickfont": {"size": 11, "color": MUTED}, "range": [-0.5, nw - 0.5]},
            "yaxis": {"tickvals": list(range(7)), "ticktext": ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"], "autorange": "reversed", "showgrid": False,
@@ -341,10 +342,10 @@ def heatmap(cube: Cube, rng, hw, cmp, mode: str, uirev) -> dict:
                "selected": {"marker": {"opacity": 0}}, "unselected": {"marker": {"opacity": 0}}, "hoverinfo": "skip", "showlegend": False,
                "selectedpoints": sel_idx or None},
               {"type": "scatter", "mode": "markers", "x": [p[0] for p in outline], "y": [p[1] for p in outline], "hoverinfo": "skip", "showlegend": False,
-               "marker": {"symbol": "square-open", "size": 17, "color": "#111827", "line": {"width": 2.2, "color": "#111827"}}}]
-    lay = {"height": 218, "margin": {"l": 36, "r": 10, "t": 26, "b": 44}, "paper_bgcolor": "white", "plot_bgcolor": "white", "showlegend": False,
+               "marker": {"symbol": "square-open", "size": 17, "color": "#f5f5f5", "line": {"width": 2.2, "color": "#f5f5f5"}}}]
+    lay = {"height": 218, "margin": {"l": 36, "r": 10, "t": 26, "b": 44}, "paper_bgcolor": BG, "plot_bgcolor": BG, "showlegend": False,
            "dragmode": "select", "clickmode": "event+select", "uirevision": uirev, "font": {"color": INK},
-           "hoverlabel": {"bgcolor": "white", "font": {"size": 12}},
+           "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}},
            "xaxis": {"tickvals": list(range(0, 24, 3)), "ticktext": [f"{h:02d}" for h in range(0, 24, 3)], "showgrid": False, "zeroline": False,
                      "fixedrange": True, "tickfont": {"size": 11, "color": MUTED}, "range": [-0.5, 23.5], "title": {"text": "hour of day", "font": {"size": 11, "color": MUTED}, "standoff": 4}},
            "yaxis": {"autorange": "reversed", "showgrid": False, "zeroline": False, "fixedrange": True, "tickfont": {"size": 11, "color": MUTED},
@@ -393,8 +394,8 @@ def class_chart(cube: Cube, rng, hw, cmp, mode: str, uirev) -> dict:
     top = float(np.nanmax(tot[has])) if has.any() and np.isfinite(tot[has]).any() else 1.0
     traces.append({"type": "bar", "x": [x[i] for i in miss], "y": [top] * len(miss), "name": "no data", "width": width, "showlegend": True,
                    "marker": {"pattern": HATCH, "line": {"width": 0}}, "hovertext": [f"<b>{labels[i]}</b><br>no data (no file)" for i in miss], "hoverinfo": "text"})
-    lay = {"height": 260, "margin": {"l": 56, "r": 14, "t": 8, "b": 34}, "paper_bgcolor": "white", "plot_bgcolor": "white", "barmode": "stack", "bargap": 0,
-           "uirevision": uirev, "dragmode": False, "font": {"color": INK}, "hoverlabel": {"bgcolor": "white", "font": {"size": 12}},
+    lay = {"height": 260, "margin": {"l": 56, "r": 14, "t": 8, "b": 34}, "paper_bgcolor": BG, "plot_bgcolor": BG, "barmode": "stack", "bargap": 0,
+           "uirevision": uirev, "dragmode": False, "font": {"color": INK}, "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}},
            "legend": {"orientation": "h", "y": -0.18, "x": 0, "font": {"size": 11}},
            "xaxis": {**_axes_common(), "type": "date", "range": xr, **({"tickformat": "%a %d %b\n%H:00", "nticks": 12} if hourly else {})},
            "yaxis": {**_axes_common(), "showgrid": True, "gridcolor": GRID, "rangemode": "tozero",

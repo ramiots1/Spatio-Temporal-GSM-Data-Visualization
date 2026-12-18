@@ -142,16 +142,17 @@ class Cube:
                 t = pd.read_parquet(P / "cell_hour_r7.parquet")
                 r7 = self._cells[7]
                 row7 = pd.Index(r7.h3_int).get_indexer(t.h3_int.to_numpy())
-                parent = {5: np.full(len(r7), -1, np.int64)}
-                par = np.array([h3i.cell_to_parent(int(c), 5) for c in r7.h3_int], dtype=np.int64)
-                parent[5] = pd.Index(self._cells[5].h3_int).get_indexer(par)
+                parent = {}
+                for pr in (5, 6):                                  # coarser resolutions = parents of the r7 cells
+                    par = np.array([h3i.cell_to_parent(int(c), pr) for c in r7.h3_int], dtype=np.int64)
+                    parent[pr] = pd.Index(self._cells[pr].h3_int).get_indexer(par)
                 self._ch = (t.hour_idx.to_numpy(), row7.astype(np.int32), t.n_events.to_numpy(), t.dur_s.to_numpy(), parent,
                             t.cls.to_numpy())
         return self._ch
 
     def window(self, rng, hw, res: int, cls_ok=None) -> dict:
         """Per-cell event count, summed duration and distinct active days inside the selection, aligned with the rows of
-        cells[res] (res 5 or 7), plus the selection's total located events (cells not drawn included)."""
+        cells[res] (res 5, 6 or 7), plus the selection's total located events (cells not drawn included)."""
         hour, row7, n, dur, parent, cls = self._load_ch()
         h0, h1 = self.clip(rng)
         a, b = np.searchsorted(hour, [h0, h1])

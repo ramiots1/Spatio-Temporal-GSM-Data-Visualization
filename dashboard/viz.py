@@ -8,14 +8,17 @@ import numpy as np
 
 from src import config as C
 
-# 3x3 bivariate palette, PALETTE[y][x]:  x = events (light -> dark), y = mean duration (blue -> neutral -> orange).
-# Lightness carries the count axis and a blue<->orange hue axis (the pair that survives red-green colour
-# blindness) carries duration. Built by search (see tests/test_dashboard_viz.py::test_palette_is_cvd_separable).
+# 3x3 bivariate palette for the DARK basemap, PALETTE[y][x]:  x = events (dim -> bright), y = mean duration
+# (blue -> neutral -> amber). On a dark map "more events" = brighter, so busy cells stand out and the few-event cells
+# recede towards the background. Blue <-> amber is the hue pair that survives red-green colour blindness.
+# Found by search in OKLCH (min neighbour DeltaE x100 = 8.1 over normal/protan/deutan/tritan; short vs long >= 17.4;
+# every class >= 12 from the basemap). See tests/test_dashboard_viz.py.
 PALETTE = [
-    ["#cbe1ff", "#7ca2f6", "#254bb2"],   # short mean duration
-    ["#e5e0dc", "#aca39b", "#5f5349"],   # medium
-    ["#ffd3b2", "#e9884d", "#962d00"],   # long
+    ["#2c5f8e", "#4c8bc4", "#6eb8fd"],   # short mean duration
+    ["#5c5c5c", "#868686", "#b2b2b2"],   # medium
+    ["#7e5115", "#b17834", "#e6a253"],   # long
 ]
+MAP_BG = "#161616"                       # approximate land colour of carto-darkmatter, for contrast checks
 
 
 def tertile_breaks(values) -> tuple[float, float]:
@@ -94,9 +97,20 @@ def pad_bounds(b, frac=C.DASH_VIEW_PADDING):
     return x0 - dx, y0 - dy, x1 + dx, y1 + dy
 
 
-def auto_resolution(zoom: float) -> int:
-    z5, z7 = C.DASH_AUTO_ZOOM
-    return 5 if zoom < z5 else 7 if zoom < z7 else 9
+def hex_px(res: int, zoom: float, lat: float = 30.0) -> float:
+    """On-screen width (px) of an H3 hexagon of resolution `res` at map zoom `zoom` (512 px tiles, MapLibre)."""
+    m_per_px = 78271.517 * math.cos(math.radians(lat)) / 2 ** zoom
+    return 2 * C.H3_EDGE_M[res] / m_per_px
+
+
+def auto_resolution(zoom: float, lat: float = 30.0) -> int:
+    """Finest resolution whose hexagons are still >= DASH_MIN_HEX_PX wide: hexagons keep a near-constant screen size
+    (one resolution step is ~2.6x in size) instead of growing with every zoom level."""
+    best = min(C.CELL_RESOLUTIONS)
+    for r in sorted(C.CELL_RESOLUTIONS):
+        if hex_px(r, zoom, lat) >= C.DASH_MIN_HEX_PX:
+            best = r
+    return best
 
 
 # ------------------------------------------------------------------ colour-vision check
@@ -136,11 +150,11 @@ def neighbour_pairs():
 
 
 # ------------------------------------------------------------------ diverging scale (period comparison)
-# Purple <-> green (survives red-green colour blindness), 7 classes, lightness strictly rising to a light-grey middle.
-# Found by search (min neighbour DeltaE x100 = 12.2 over normal/protan/deutan/tritan; the ColorBrewer PRGn steps
-# had 2.3 between the pale classes) and kept >= 6 away from the light basemap. class 0 = share fell most in B.
-DIVERGING = ["#762a83", "#a36eb0", "#c09acd", "#dbdbdb", "#8cc292", "#549d65", "#1b7837"]
-SEQUENTIAL = [[0, "#eef3fc"], [0.5, "#7ca2f6"], [1, "#1b3a8f"]]        # one hue, light -> dark (counts, durations)
+# Purple <-> green (survives red-green colour blindness), 7 classes, for the DARK map: the "about the same" class is a
+# dark grey that sits close to the basemap and the colour gets BRIGHTER the bigger the change.
+# Found by search (min neighbour DeltaE x100 = 14.1 over normal/protan/deutan/tritan). class 0 = share fell most in B.
+DIVERGING = ["#fca8f9", "#cb7cc8", "#8c588a", "#414141", "#467c55", "#60b278", "#8be1a3"]
+SEQUENTIAL = [[0, "#1c2b45"], [0.5, "#3f78c4"], [1, "#b9dcff"]]        # one hue, dark -> bright (dark UI: more = brighter)
 
 
 def log2_share_ratio(n_a, n_b, tot_a, tot_b, pseudo: float = C.CMP_PSEUDO_EVENTS) -> np.ndarray:
@@ -168,12 +182,13 @@ def fmt_ratio(log2r: float) -> str:
 
 
 # ------------------------------------------------------------------ categorical colours (checked in tests with delta_e)
-# Okabe-Ito based; minimum pairwise DeltaE x100 over normal/protan/deutan/tritan is 8.6 for SEG_COLORS, 9.6 for FLAG_COLORS.
-SEG_COLORS = {"stationary": "#009e73", "mobile_brief": "#e69f00", "mobile_long": "#0072b2", "unknown": "#a3acb9", "anomalous": "#d55e00"}
-FLAG_COLORS = {"speed_gt_max": "#d55e00", "outside_bbox": "#0072b2", "duration_mismatch": "#cc79a7", "zero_coords": "#000000",
-               "end_before_start": "#56b4e9", "swapped_latlon": "#f0e442"}
-LINE_RAMP = ["#9ca3af", "#6b7280", "#4b5563", "#1f2937", "#000000"]      # mobile_long lines by duration bin: neutral grey -> black
-# (a neutral ramp on purpose: blue/orange already mean short/long duration on the hexagons, orange is the anomaly colour)
+# Searched for the dark UI with unknown = grey and anomalous / speed = coral fixed; minimum pairwise DeltaE x100 over
+# normal/protan/deutan/tritan is 8.9 for SEG_COLORS and 9.7 for FLAG_COLORS, all >= 25 from the card background.
+SEG_COLORS = {"stationary": "#b1ed64", "mobile_brief": "#6e99fd", "mobile_long": "#fda4f9", "unknown": "#8c8c8c", "anomalous": "#ff6b4a"}
+FLAG_COLORS = {"speed_gt_max": "#ff6b4a", "outside_bbox": "#3bb39c", "duration_mismatch": "#fb89e9", "zero_coords": "#f5f5f5",
+               "end_before_start": "#877cf8", "swapped_latlon": "#69f6a9"}
+LINE_RAMP = ["#5a5a5a", "#7d7d7d", "#a3a3a3", "#cfcfcf", "#ffffff"]   # mobile_long lines by duration bin: dim grey -> white
+# (neutral on purpose: blue/amber already mean short/long on the hexagons and coral is the anomaly colour)
 
 
 def segment_bin_labels() -> list[str]:

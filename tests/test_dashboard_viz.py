@@ -59,9 +59,20 @@ def test_viewport_falls_back_to_centre_and_zoom_and_to_defaults():
 
 
 def test_auto_resolution_thresholds():
-    z5, z7 = C.DASH_AUTO_ZOOM
-    assert viz.auto_resolution(z5 - 0.01) == 5 and viz.auto_resolution(z5) == 7
-    assert viz.auto_resolution(z7 - 0.01) == 7 and viz.auto_resolution(z7) == 9
+    # the chosen resolution is the finest whose hexagons are still >= DASH_MIN_HEX_PX wide on screen,
+    # so hexagons keep a roughly constant on-screen size instead of growing as the user zooms in
+    for lat in (20.0, 33.0, 36.5):
+        prev = 0
+        for z in [x / 4 for x in range(16, 61)]:
+            r = viz.auto_resolution(z, lat)
+            assert r in C.CELL_RESOLUTIONS and r >= prev
+            prev = r
+            if r != min(C.CELL_RESOLUTIONS):
+                assert viz.hex_px(r, z, lat) >= C.DASH_MIN_HEX_PX
+            finer = [q for q in C.CELL_RESOLUTIONS if q > r]
+            if finer:
+                assert viz.hex_px(min(finer), z, lat) < C.DASH_MIN_HEX_PX
+    assert viz.auto_resolution(5, 33) == 5 and viz.auto_resolution(13, 33) == 9
 
 
 def test_pad_bounds():
@@ -75,8 +86,9 @@ def _L(hex_color):
 
 
 def test_palette_lightness_encodes_event_count():
-    for row in viz.PALETTE:                                  # darker as the count class grows
-        assert _L(row[0]) - _L(row[1]) > 0.12 and _L(row[1]) - _L(row[2]) > 0.12
+    for row in viz.PALETTE:                                  # dark basemap: brighter as the count class grows
+        assert _L(row[1]) - _L(row[0]) > 0.08 and _L(row[2]) - _L(row[1]) > 0.08
+        assert _L(row[0]) > _L(viz.MAP_BG) + 0.15             # even the lowest class stands out from the basemap
 
 
 @pytest.mark.parametrize("mode", MODES)

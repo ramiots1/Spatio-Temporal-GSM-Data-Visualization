@@ -19,7 +19,7 @@ Run from the repository root, in this order (about 25 minutes in total, 8 GB RAM
 ```
 python -m src.ingest       # inventory + parse all CSVs   -> raw_combined.parquet, coverage_calendar.parquet  (~5 min)
 python -m src.preprocess   # clean, flag, H3 index        -> events.parquet, hotspots.parquet               (~19 min)
-python -m src.aggregate    # dashboard tables             -> hourly, cells_r5/r7/r9, daily, cell_daily_r7, segments, timeline_hourly, cell_hour_r7, anomalies (~35 s)
+python -m src.aggregate    # dashboard tables             -> hourly, cells_r5..r9, daily, cell_daily_r7, segments, timeline_hourly, cell_hour_r7, anomalies (~35 s)
 python -m pytest           # unit tests
 ```
 `python -m src.eda` is optional: it regenerates `docs/eda_output.txt` and `docs/figures/`.
