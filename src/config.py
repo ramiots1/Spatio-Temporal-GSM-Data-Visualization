@@ -58,3 +58,12 @@ CONF_MEDIUM = (10, 3)
 ANOMALY_ANY_FLAGS = ANOMALOUS_FLAGS + ("flag_value_ge_30",)   # "anomaly share" of a cell
 SEGMENT_CLASSES = ("stationary", "mobile_brief", "mobile_long", "anomalous", "unknown")
 CELL_DAILY_RES = 7                         # resolution of cell_daily_r7.parquet
+
+# --- Dashboard (dashboard/app.py) ------------------------------------------------
+DASH_BASEMAP = "carto-positron"            # no API key needed
+DASH_INIT_VIEW = (29.5, 2.5, 4.9)          # lat, lon, zoom: whole of Algeria
+DASH_AUTO_ZOOM = (5.8, 8.0)                # auto resolution: zoom < 5.8 -> r5, < 8.0 -> r7, else r9
+DASH_MAX_CELLS = 30_000                    # never draw more hexagons than this; fall back to a coarser resolution
+DASH_VIEW_PADDING = 0.15                   # fraction added around the visible bounds when filtering cells
+DASH_OPACITY = {"high": 0.88, "medium": 0.55, "sparse": 0.22}   # sparse cells are faded
+DASH_PORT = 8050

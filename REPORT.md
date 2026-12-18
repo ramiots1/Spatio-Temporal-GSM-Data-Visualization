@@ -88,10 +88,29 @@ Median cell: r7 has 17 events over 11 days; r9 has 5 events over 5 days. At r9 m
 - Days with partial coverage (2023-12-09 to 12-14, 12-16 and 12-17) are included in these tables with their low counts; the dashboard has to mark them.
 
 ## 3. Graphical & UX choices
+
+_Status: the map view and the header (banner, KPIs) are built (`dashboard/app.py`); timeline, calendar heatmap, weekday x hour, period comparison and segment inspection are still to come and will be described here._
+
 ### 3.1 Encodings (frequency vs duration)
+- **Marks.** H3 hexagons from the precomputed cell tables, so a hexagon holds many events and nothing is overplotted. Neighbouring hexagons are separated by a 0.4 px white outline.
+- **Colour = two variables at once** (3x3 bivariate scale). Columns: number of events in the cell (lightness, light to dark). Rows: mean outage duration of its events (hue: blue = short, neutral = medium, orange = long). Both are classed into tertiles of their log10 value, computed per resolution over all drawn cells, so each class holds about a third of the cells and a few very busy cells (max 15,000+ events per r5 cell) cannot flatten the rest of the scale. The class boundaries are printed in the legend, e.g. at r5: events <= 75 / 75-796 / > 796 and mean duration <= 3 min 37 s / 3 min 37 s-5 min 34 s / > 5 min 34 s.
+- **Legend.** A 3x3 grid of swatches with both axes labelled, the numeric class boundaries of the current resolution, the confidence key and two non-colour keys (no hexagon = UNKNOWN; black dot = excluded depot/stuck-GPS point). It is redrawn when the resolution changes.
+- **Resolution.** Auto by zoom (r5 below zoom 5.8, r7 up to 8.0, r9 beyond), or fixed r5 / r7 / r9. Only hexagons inside the viewport are sent for r7/r9; if a view would need more than 30,000 hexagons a coarser resolution is drawn instead and the status line says so.
+- **Hover** shows the cell id, event count, outage hours, mean / median / p90 duration, distinct active days, confidence, the anomalous share and the share of events positioned from their end point.
+
 ### 3.2 Colorblind-safe palettes & bivariate scales
+- The common Stevens purple-blue bivariate scale was tried first and rejected: its worst pair (#be64ac vs #5698b9) is only DeltaE 2.2 apart for a deuteranope (OKLab x 100, validator `--pairs all`). The palette used instead was found by a search over lightness / hue / chroma (blue, neutral, orange on the duration axis; lightness on the count axis); the pair blue-orange stays separable under red-green colour blindness.
+- Safety check (simulated protanopia, deuteranopia, tritanopia, Machado matrices; tests `tests/test_dashboard_viz.py`). Minimum DeltaE between **neighbouring classes**: normal 5.5, protan 4.8, deutan 5.3, tritan 5.3. Minimum DeltaE between the **short and long** duration class in the same count column: 11.3 / 10.1 / 10.8 / 10.4. Lightness falls by more than 0.12 (OKLab L) per count step in every row, so the count axis does not depend on hue at all.
+- Limits, stated plainly: neighbouring classes sit in the 6-8 "floor" band of the generic categorical rule and below it for protanopia (4.8), and an all-pairs test would fail (the pale corner classes are near-white by construction). The secondary encodings are the printed class boundaries, the hover values, and the faded rendering of low-confidence cells. The map is not meant to be read by colour alone.
+
 ### 3.3 Missing data vs healthy coverage
-_TODO_
+- A permanent amber banner above everything: "Only <30% signal events are logged. Empty areas are UNKNOWN (good coverage or no traffic), not healthy."
+- No hexagon is drawn where no event was logged: the empty space around the fleet's roads is deliberately left as plain basemap (see `docs/figures/dashboard_overview.png`: the logged events trace the road network). The legend has a dashed empty swatch labelled "no hexagon = UNKNOWN, not healthy". No colour on the scale means "healthy".
+- **Confidence by transparency:** high 88% opacity, medium 55%, sparse 22% (thresholds in section 2.4); legend entries show each level. Sparse cells are drawn first, so solid cells sit on top.
+- **Unlocated events** are never silently dropped: the KPI row and a note under the map state "16,565 events (0.10%) have no location and are not on the map"; a second sentence states that another 3,368,262 events (21.0%) have no start coordinate and are drawn at their end point (hover shows the per-cell share).
+- **Days without a file** are shown as "334 / 396 days with data" with the sub-line "62 days have no file (shown as no data, not 0)"; the daily table holds NaN, not 0, for them.
+- Depot / stuck-GPS coordinates are excluded from cell counts and drawn as black dots so they cannot be mistaken for dead zones.
+- **Start-up.** The dashboard loads about 16 MB of Parquet (cells and daily tables, no raw data): ready in about 5.5 s (HTTP responding at 6-7 s) on the development machine, measured over 3 runs. Hexagon outlines are built once per resolution in the background after start, so the first r5 view is immediate and a view of 10,000 hexagons is built in about 30 ms and serialised in about 60 ms.
 
 ## 4. Predictive analytics
 _TODO_

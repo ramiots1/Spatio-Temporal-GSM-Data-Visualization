@@ -4,17 +4,34 @@ Interactive Plotly Dash dashboard exposing sampling bias, temporal patterns and 
 event-triggered fleet telemetry.
 
 ## Setup
-_TODO: Python 3.11, venv, `pip install -r requirements.txt`._
+Python 3.11:
+```
+python -m venv .venv && .venv\Scripts\activate      # Windows (use source .venv/bin/activate on Linux/macOS)
+pip install -r requirements.txt
+```
 
 ## Getting the data
 _TODO: download from the Kaggle Data tab and extract into `data/raw/` so files sit at
 `data/raw/Rapports Signal GSM/<Month> <year>/Detailed Event Report DD-MM.csv`._
 
 ## Running the pipeline
-_TODO: commands that produce `data/processed/*.parquet`._
+Run from the repository root, in this order (about 25 minutes in total, 8 GB RAM is enough):
+```
+python -m src.ingest       # inventory + parse all CSVs   -> raw_combined.parquet, coverage_calendar.parquet  (~5 min)
+python -m src.preprocess   # clean, flag, H3 index        -> events.parquet, hotspots.parquet               (~19 min)
+python -m src.aggregate    # dashboard tables             -> hourly, cells_r5/r7/r9, daily, cell_daily_r7, segments (~30 s)
+python -m pytest           # unit tests
+```
+`python -m src.eda` is optional: it regenerates `docs/eda_output.txt` and `docs/figures/`.
 
 ## Running the dashboard
-_TODO: command + URL._
+```
+python -m dashboard.app    # then open http://127.0.0.1:8050
+```
+It reads only the precomputed files in `data/processed/` (`cells_*`, `daily`, `hotspots`) and is ready in about 6 s.
+The basemap (Carto, OpenStreetMap data) needs no API key but needs an internet connection.
+
+![overview](docs/figures/dashboard_overview.png)
 
 ## Repository layout
 `src/` · `notebooks/` · `dashboard/` · `docs/` · `data/` (gitignored) · `REPORT.md`
