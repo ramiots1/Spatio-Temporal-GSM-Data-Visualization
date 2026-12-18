@@ -1,0 +1,25 @@
+# Data (never commit)
+data/raw/
+data/processed/
+*.parquet
+*.csv
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.env
+.ipynb_checkpoints/
+.pytest_cache/
+.ruff_cache/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Claude Code local context (not for the public repo)
+CLAUDE.md
+.claude/
