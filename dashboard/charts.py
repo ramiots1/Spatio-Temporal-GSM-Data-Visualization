@@ -17,7 +17,8 @@ BG = "rgba(0,0,0,0)"                               # figures sit on the card bac
 EV_COLOR, EV_LIGHT = "#6ea8fe", "#34507c"          # events: bright = Sun-Thu, dim = Fri/Sat (fewer vehicles)
 OUT_COLOR, OUT_LIGHT = "#f0a35e", "#7a5232"        # outage minutes
 SEL_FILL, SEL_LINE = "rgba(245,184,61,0.14)", "#f5b83d"
-CMP_COLORS = {"A": "#cbd5e1", "B": "#22d3ee"}
+CMP_COLORS = {"A": "#cbd5e1", "B": "#c4b5fd"}          # B lavender: not the teal / red-orange of the change scale
+SURGE_COLOR = "#f472b6"                            # surge markers: pink, not the blue bars nor the amber selection
 HATCH = {"shape": "/", "fgcolor": "#5e5e5e", "bgcolor": "#1c1c1c", "size": 6, "solidity": 0.4}
 WEEKEND = (4, 5)                                   # Friday, Saturday (Algeria)
 SUN_FIRST = [6, 0, 1, 2, 3, 4, 5]                  # heatmap / calendar row order
@@ -129,18 +130,38 @@ def _base_layout(height, uirev):
 
 
 # ----------------------------------------------------------------------------- timelines
-def overview(cube: Cube, rng, hw, cmp, uirev) -> dict:
-    """Full-history strip of daily events: the place to brush a range."""
+def surge_trace(surges: pd.DataFrame) -> dict:
+    """Model-estimate markers above the bars of surge days (src/ml_surges.py), on an overlay axis [0, 1].
+    A marker sits at noon of its day, so clicking it selects exactly that day (same path as clicking a bar)."""
+    s = surges[surges.is_surge]
+    hov = [f"<b>Outage surge · model estimate</b><br>{d:%a %d %b %Y}<br>"
+           f"outage <b>{a / 60:,.0f} h</b> vs expected {e / 60:,.0f} h (<b>{p:+.0f}%</b>)<br>"
+           f"robust z = {z:.1f} · driver: <b>{t}</b><br>"
+           f"events {ae:,.0f} vs {ee:,.0f} · min/event {m:.1f} vs {me:.1f}<br><i>click: show this day on the map</i>"
+           for d, a, e, p, z, t, ae, ee, m, me in zip(s.date, s.actual_minutes, s.expected_minutes, s.pct_above, s.z, s.surge_type,
+                                                      s.actual_events, s.expected_events, s.minutes_per_event, s.expected_minutes_per_event)]
+    return {"type": "scatter", "mode": "markers", "x": [_fmt(d + pd.Timedelta(hours=12)) for d in s.date], "y": [0.93] * len(s),
+            "xaxis": "x", "yaxis": "y2", "name": "surge", "cliponaxis": False,
+            "marker": {"symbol": "triangle-down", "size": 11, "color": SURGE_COLOR, "line": {"color": "#141414", "width": 1.5}},
+            "selected": {"marker": {"opacity": 1}}, "unselected": {"marker": {"opacity": 1}},
+            "hovertext": hov, "hoverinfo": "text", "showlegend": False}
+
+
+def overview(cube: Cube, rng, hw, cmp, uirev, height: int = 118, surges: pd.DataFrame | None = None) -> dict:
+    """Full-history strip of daily events: the place to brush a range. Surge days get a marker above their bar."""
     s = cube.daily_series(hw)
     x, labels, weekend = _day_geometry(cube, 0, cube.n_days)
     traces = _bar_panel(x, s["ev"], s["has"], weekend, EV_COLOR, EV_LIGHT, "events", "events", labels, 86_400_000)
     shapes, notes = _bands(cube, rng, cmp)
-    lay = _base_layout(118, uirev)
+    lay = _base_layout(height, uirev)
     lay.update({"xaxis": {**_axes_common(), "type": "date", "range": [_fmt(cube.origin), _fmt(cube.origin + pd.Timedelta(days=cube.n_days))],
                           "tickformat": "%b %Y", "dtick": "M1", "ticklabelmode": "period"},
                 "yaxis": {**_axes_common(), "showgrid": True, "gridcolor": GRID, "tickformat": ".2s", "nticks": 3, "rangemode": "tozero"},
                 "shapes": shapes, "annotations": notes + _gap_notes(x, s["has"], C.GAP_LABEL_MIN_DAYS, "paper")})
     lay["margin"]["b"] = 22
+    if surges is not None and surges.is_surge.any():
+        traces.append(surge_trace(surges))
+        lay["yaxis2"] = {"overlaying": "y", "range": [0, 1], "visible": False, "fixedrange": True}
     return {"data": traces, "layout": lay}
 
 

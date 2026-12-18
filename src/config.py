@@ -61,15 +61,26 @@ CELL_DAILY_RES = 7                         # resolution of cell_daily_r7.parquet
 
 # --- Dashboard (dashboard/app.py) ------------------------------------------------
 DASH_BASEMAP = "carto-darkmatter"          # no API key needed (dark UI)
-DASH_INIT_VIEW = (29.5, 2.5, 4.9)          # lat, lon, zoom: whole of Algeria
+DASH_INIT_VIEW = (32.3, 3.0, 4.6)          # lat, lon, zoom: northern Algeria (where the fleet drives) down to In Salah
 CELL_RESOLUTIONS = (5, 6, 7, 8, 9)         # cell tables for the map (r6/r8 derived from each event's r9 cell)
 H3_EDGE_M = {5: 8544, 6: 3229, 7: 1220, 8: 461, 9: 174}   # average H3 hexagon edge length (m)
 DASH_MIN_HEX_PX = 14                       # auto resolution: the finest one whose hexagons are still >= 14 px wide on screen,
                                            # so hexagons keep a near-constant screen size (14-37 px) while zooming
 DASH_MAX_CELLS = 30_000                    # never draw more hexagons than this; fall back to a coarser resolution
 DASH_VIEW_PADDING = 0.15                   # fraction added around the visible bounds when filtering cells
-DASH_OPACITY = {"high": 0.88, "medium": 0.55, "sparse": 0.22}   # sparse cells are faded
+DASH_OPACITY = {"high": 0.9, "medium": 0.62}   # fill opacity; sparse cells get NO fill, only an outline ("uncertain", not "low")
+DASH_SPARSE_OUTLINE = ("rgba(235,235,235,0.5)", 1.0)   # colour, width (px) of the sparse-cell outline
+DASH_DEFAULT_METRIC = "outage"             # total outage time per cell (events x mean duration)
+DASH_N_CLASSES = 7                         # sequential map classes, equal width on a log scale ...
+DASH_CLIP_QUANTILE = 0.99                  # ... between the minimum and this quantile (the top class takes the rest)
+DASH_CITY_LABEL_MAX_ZOOM = 7               # our major-city labels below this zoom; above it the basemap labels suffice
 DASH_PORT = 8050
+
+# --- "Top dead zones" panel ----------------------------------------------------------------------
+TOP_DZ_N = 10                              # how many cells are listed
+TOP_DZ_RES = 7                             # ranked at r7 (~1.2 km): a named place, not a whole district
+TOP_DZ_CONFIDENCE = ("high",)              # only cells with enough events AND distinct days (CONF_HIGH) are ranked
+TOP_DZ_FLY_ZOOM = 9.3                      # map zoom when flying to a listed cell (auto resolution then shows r7)
 
 # --- Linked views / period comparison (dashboard/query.py, dashboard/charts.py) -------------------
 TIMELINE_HOURLY_MAX_HOURS = 72             # a selected range of <= 3 days switches the timeline to hourly bars
@@ -93,3 +104,13 @@ SEGMENT_BIN_EDGES_S = (600, 1200, 1800, 3600)   # line colour classes: 5-10 / 10
 MAX_ANOMALY_POINTS = 6000                  # anomaly points drawn at once (fixed sample of those in view)
 INSPECTOR_PAGE_SIZE = 12
 HIST_BINS_PER_DECADE = 4                   # inspector duration histogram: log10 bins
+
+# --- ML step C: duration surges (src/ml_surges.py) ---------------------------------------------------------------
+SURGE_LOOKBACK_WEEKS = 6                   # expectation = median of the same weekday over the previous 6 weeks ...
+SURGE_MIN_HISTORY = 3                      # ... with at least 3 of those days having a file (else: no expectation)
+SURGE_MAD_SCALE = 1.4826                   # MAD -> sigma for normal data
+SURGE_MAD_FLOOR_FRAC = 0.05                # MAD never below 5 % of the median (a flat history would give z = inf)
+SURGE_Z = 3.0                              # robust z above this on outage minutes = surge
+SURGE_TYPE_Z = 2.0                         # driver test: events and/or minutes-per-event robust z above this
+SURGE_LOW_ACTIVITY = 0.2                   # a day with < 20 % of a typical same-weekday day's events (holiday or partial
+                                           # file, e.g. 9-16 Dec 2023) is scored but never used as a reference day

@@ -109,14 +109,15 @@ def test_callback_returns_figure_legend_and_caps_cells():
     from dashboard import app as A
     sel = {"rng": None, "hw": None, "n": 0}
     args = ("explore", None, None, None, None, ["hex"], list(C.SEGMENT_CLASSES), list(C.DURATION_CLASSES_ALL), ["sparse"])
-    fig, legend, status, key = A.update("auto", None, sel, *args, None)
+    tail = (C.DASH_DEFAULT_METRIC, [], None)                             # metric, bivariate toggle, inspector store
+    fig, legend, status, key, _ = A.update("auto", None, sel, *args, *tail, None, None)
     assert "r5" in status and fig["data"] and key.startswith("5:")
-    assert A.update("auto", None, sel, *args, key)[0] is A.no_update   # same view -> nothing re-sent
+    assert A.update("auto", None, sel, *args, *tail, key, None)[0] is A.no_update   # same view -> nothing re-sent
     ALL = ("all",)
     fig, res, n, note, *_ = A.make_figure(9, (-9, 18, 12, 38), ALL)    # whole country at r9 -> must fall back
     assert res < 9 and n <= C.DASH_MAX_CELLS and "zoom in" in note
     fig, res, n, note, *_ = A.make_figure(9, (2.9, 36.6, 3.3, 36.9), ALL)   # Algiers -> r9 is drawn
     assert res == 9 and 0 < n <= C.DASH_MAX_CELLS
     confs = [t["name"] for t in fig["data"] if t["type"] == "choroplethmap"]
-    assert confs == [c for c in ("sparse", "medium", "high") if c in confs]   # faintest drawn first
-    assert all(t["marker"]["opacity"] == C.DASH_OPACITY[t["name"]] for t in fig["data"] if t["type"] == "choroplethmap")
+    assert confs == [c for c in ("sparse", "medium", "high") if c in confs]   # sparse outlines first, solid cells on top
+    assert all(t["marker"]["opacity"] == C.DASH_OPACITY[t["name"]] for t in fig["data"] if t["type"] == "choroplethmap" and t["name"] != "sparse")

@@ -163,9 +163,14 @@ class Cube:
         if cls_ok is not None:
             kc = cls_ok[cls[a:b]]
             k = kc if k is None else k & kc
+        cl = cls[a:b]
         if k is not None:
-            hr, cell, n, dur = hr[k], cell[k], n[k], dur[k]
+            hr, cell, n, dur, cl = hr[k], cell[k], n[k], dur[k], cl[k]
         total = float(n.sum())
+        dur_total = float(dur.sum())
+        by_seg = np.bincount(cl // len(DUR), n, len(SEG))              # located events per segment class
+        if res is None:                                                 # totals only (KPIs)
+            return {"total": total, "dur_total": dur_total, "by_seg": by_seg}
         if res != 7:
             cell = np.where(cell >= 0, parent[res][np.maximum(cell, 0)], -1)
         k = cell >= 0
@@ -178,7 +183,7 @@ class Cube:
         ok = self.hw_ok(hw)[h0:h1] & self.has[h0:h1]
         data_days = len(np.unique(self.day[h0:h1][ok])) if ok.any() else 0
         return {"n": np.bincount(cell, n, nc), "dur_s": np.bincount(cell, dur, nc), "days": seen.sum(1),
-                "total": total, "data_days": data_days}
+                "total": total, "dur_total": dur_total, "by_seg": by_seg, "data_days": data_days}
 
 
 def confidence(n, days, data_days: int) -> np.ndarray:

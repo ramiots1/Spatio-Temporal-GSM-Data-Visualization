@@ -8,15 +8,22 @@ import numpy as np
 
 from src import config as C
 
-# 3x3 bivariate palette for the DARK basemap, PALETTE[y][x]:  x = events (dim -> bright), y = mean duration
-# (blue -> neutral -> amber). On a dark map "more events" = brighter, so busy cells stand out and the few-event cells
-# recede towards the background. Blue <-> amber is the hue pair that survives red-green colour blindness.
-# Found by search in OKLCH (min neighbour DeltaE x100 = 8.1 over normal/protan/deutan/tritan; short vs long >= 17.4;
-# every class >= 12 from the basemap). See tests/test_dashboard_viz.py.
+# ---- default map colour: ONE metric, sequential, perceptually uniform (matplotlib "inferno" sampled from t = 0.32 to
+# 0.98: the near-black start of inferno is cut so the lowest class is still 0.20 OKLab L brighter than the dark basemap).
+# 7 classes on a log scale, top class = at or above the 99th percentile. No blue (reads as "healthy") and no grey (reads
+# as "no data") in the hexagon fill. Neighbouring classes are >= 8.69 DeltaE x100 apart under normal / protan / deutan /
+# tritan vision (tests/test_redesign.py).
+SEQ7 = ["#721a6e", "#a02a63", "#ca404a", "#ea632a", "#fa9207", "#f9c72f", "#f5f992"]
+N_SEQ = len(SEQ7)
+
+# ---- "Advanced" bivariate view, PALETTE[y][x]: x = events (dim -> purple), y = mean duration (dim -> orange). Lightness
+# rises with BOTH axes (low-low = dim mauve, high-high = bright pink), so it still reads as "more = brighter".
+# Searched in OKLCH: min DeltaE x100 between grid neighbours 9.5, and 9.5 between the mirror classes (purple-only vs
+# orange-only), over normal / protan / deutan / tritan.
 PALETTE = [
-    ["#2c5f8e", "#4c8bc4", "#6eb8fd"],   # short mean duration
-    ["#5c5c5c", "#868686", "#b2b2b2"],   # medium
-    ["#7e5115", "#b17834", "#e6a253"],   # long
+    ["#4c3549", "#5c528a", "#7c6ac3"],   # short mean duration: few -> many events
+    ["#824c26", "#a2647f", "#bc82c8"],   # medium
+    ["#b6611b", "#db7c76", "#fd99c5"],   # long
 ]
 MAP_BG = "#161616"                       # approximate land colour of carto-darkmatter, for contrast checks
 
@@ -40,13 +47,74 @@ def bivariate_index(xc, yc) -> np.ndarray:
     return np.asarray(yc) * 3 + np.asarray(xc)
 
 
-def discrete_colorscale() -> list:
-    """Plotly colorscale giving class k (z in [k, k+1)) its colour, for z in [0, 9]."""
-    flat = [c for row in PALETTE for c in row]
-    scale = []
-    for k, c in enumerate(flat):
-        scale += [[k / 9, c], [(k + 1) / 9, c]]
+def _steps(colors: list) -> list:
+    n, scale = len(colors), []
+    for k, c in enumerate(colors):
+        scale += [[k / n, c], [(k + 1) / n, c]]
     return scale
+
+
+def discrete_colorscale() -> list:
+    """Plotly colorscale giving bivariate class k (z in [k, k+1)) its colour, for z in [0, 9]."""
+    return _steps([c for row in PALETTE for c in row])
+
+
+def seq_colorscale() -> list:
+    """Plotly colorscale giving sequential class k (z in [k, k+1)) its colour, for z in [0, N_SEQ]."""
+    return _steps(SEQ7)
+
+
+# ------------------------------------------------------------------ single-metric classes (default map)
+METRICS = {   # key -> (label, unit used in the legend)
+    "outage": ("Total outage time", "h"),
+    "events": ("Events", "events"),
+    "mean": ("Mean outage duration", "s"),
+    "rate": ("Events per active day", "/day"),
+}
+
+
+def metric_values(metric: str, event_count, outage_minutes, active_days) -> np.ndarray:
+    n = np.asarray(event_count, dtype="float64")
+    m = np.asarray(outage_minutes, dtype="float64")
+    if metric == "outage":
+        return m / 60.0                                        # hours
+    if metric == "events":
+        return n
+    if metric == "mean":
+        return np.divide(m * 60.0, n, out=np.zeros_like(n), where=n > 0)
+    d = np.asarray(active_days, dtype="float64")
+    return np.divide(n, d, out=np.zeros_like(n), where=d > 0)
+
+
+def log_breaks(values, k: int = N_SEQ, clip_q: float = 0.99) -> tuple[float, float, np.ndarray]:
+    """(lo, hi, inner edges): k classes of equal width in log10 between the minimum and the clip_q quantile of the
+    positive values. Everything at or above the quantile falls in the top class, so a handful of extreme cells
+    cannot compress the rest of the scale."""
+    v = np.asarray(values, dtype="float64")
+    v = v[np.isfinite(v) & (v > 0)]
+    if v.size == 0:
+        return 1.0, 1.0, np.ones(k - 1)
+    lo, hi = float(v.min()), float(np.quantile(v, clip_q))
+    if hi <= lo:
+        hi = lo * 1.0001
+    return lo, hi, 10 ** np.linspace(np.log10(lo), np.log10(hi), k + 1)[1:-1]
+
+
+def seq_class(values, edges) -> np.ndarray:
+    """0 .. len(edges) with '<= edge' semantics (top class = above the last edge)."""
+    return np.digitize(np.asarray(values, dtype="float64"), edges, right=True)
+
+
+def fmt_metric(metric: str, v: float) -> str:
+    if v is None or not np.isfinite(v):
+        return "n/a"
+    if metric == "mean":
+        return fmt_duration(v)
+    if metric == "outage":
+        return f"{v:,.0f} h" if v >= 10 else f"{v:,.1f} h"
+    if metric == "rate":
+        return f"{v:,.1f}/day" if v < 100 else f"{v:,.0f}/day"
+    return f"{v:,.0f}"
 
 
 def fmt_duration(sec) -> str:
@@ -150,12 +218,13 @@ def neighbour_pairs():
 
 
 # ------------------------------------------------------------------ diverging scale (period comparison)
-# Purple <-> green (survives red-green colour blindness), 7 classes, for the DARK map: the "about the same" class is a
-# dark grey that sits close to the basemap and the colour gets BRIGHTER the bigger the change.
-# Found by search (min neighbour DeltaE x100 = 14.1 over normal/protan/deutan/tritan). class 0 = share fell most in B.
-DIVERGING = ["#fca8f9", "#cb7cc8", "#8c588a", "#414141", "#467c55", "#60b278", "#8be1a3"]
-SEQUENTIAL = [[0, "#1c2b45"], [0.5, "#3f78c4"], [1, "#b9dcff"]]        # one hue, dark -> bright (dark UI: more = brighter)
-
+# Teal (the cell's share of events FELL in B: improved) <-> red-orange (share ROSE: worse), 7 classes, neutral dark
+# grey midpoint ("about the same") close to the basemap; the colour gets BRIGHTER the bigger the change. Teal vs
+# red-orange separates on the blue-yellow axis, which red-green colour blindness keeps. Searched in OKLCH: min DeltaE
+# x100 between neighbouring classes 8.3 and 9.2 between mirror classes, over normal / protan / deutan / tritan.
+# class 0 = share fell most in B.
+DIVERGING = ["#4ecfd4", "#2bb0b5", "#1e8589", "#363636", "#a3634f", "#d5836a", "#f7a085"]
+SEQUENTIAL = [[k / (N_SEQ - 1), c] for k, c in enumerate(SEQ7)]   # continuous version for the calendar / heatmap
 
 def log2_share_ratio(n_a, n_b, tot_a, tot_b, pseudo: float = C.CMP_PSEUDO_EVENTS) -> np.ndarray:
     """log2 of (share of period B's events) / (share of period A's events) per cell, pseudo-counted."""
@@ -169,11 +238,7 @@ def diverging_class(log2r, breaks=C.CMP_LOG2_BREAKS) -> np.ndarray:
 
 
 def diverging_colorscale() -> list:
-    n = len(DIVERGING)
-    scale = []
-    for k, c in enumerate(DIVERGING):
-        scale += [[k / n, c], [(k + 1) / n, c]]
-    return scale
+    return _steps(DIVERGING)
 
 
 def fmt_ratio(log2r: float) -> str:
@@ -188,7 +253,8 @@ SEG_COLORS = {"stationary": "#b1ed64", "mobile_brief": "#6e99fd", "mobile_long":
 FLAG_COLORS = {"speed_gt_max": "#ff6b4a", "outside_bbox": "#3bb39c", "duration_mismatch": "#fb89e9", "zero_coords": "#f5f5f5",
                "end_before_start": "#877cf8", "swapped_latlon": "#69f6a9"}
 LINE_RAMP = ["#5a5a5a", "#7d7d7d", "#a3a3a3", "#cfcfcf", "#ffffff"]   # mobile_long lines by duration bin: dim grey -> white
-# (neutral on purpose: blue/amber already mean short/long on the hexagons and coral is the anomaly colour)
+# (neutral on purpose: lines are not hexagons, and the inferno fill already uses every warm hue)
+ANOMALY_RING = "#ffffff"   # anomaly points: one marker style (white ring), never a colour of the fill scale
 
 
 def segment_bin_labels() -> list[str]:

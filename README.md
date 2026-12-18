@@ -28,24 +28,32 @@ python -m pytest           # unit tests
 ```
 python -m dashboard.app    # then open http://127.0.0.1:8050
 ```
-It reads only the precomputed files in `data/processed/` (`cells_*`, `daily`, `timeline_hourly`, `cell_hour_r7`, `anomalies`, `segments`, `hotspots`) and is ready in about 5 s.
+It reads only the precomputed files in `data/processed/` (`cells_*`, `daily`, `timeline_hourly`, `cell_hour_r7`, `cell_daily_r7`, `anomalies`,
+`segments`, `hotspots`) and is ready in about 5 s. The layout fits one 1366 x 768 screen (the demo projector).
 Only the hexagon inspector also queries `data/processed/events.parquet` (DuckDB) when you click a hexagon.
-The basemap (Carto, OpenStreetMap data) needs no API key but needs an internet connection.
+The basemap (Carto, OpenStreetMap data) needs no API key but needs an internet connection. Place names are offline (`dashboard/geo.py`).
 
-**Linked views.** Brush the timeline (full-history strip or the detail chart, hourly below 3 days), pick days on the calendar,
-or box-select weekday x hour cells: the map, KPIs and the other charts follow. "Compare two periods" colours each hexagon
-by the change of its *share* of the period's events (B vs A), so fleet-activity differences do not drive the picture.
+**Map.** Colour = one metric (sidebar "Metric"): total outage time (default), events, mean outage duration or events per active day,
+7 inferno classes on a log scale clipped at the 99th percentile. Outlined hexagons are sparse (uncertain, not low); no hexagon = unknown.
+"Advanced" holds the manual resolution (r5-r9; Auto keeps hexagons 14-37 px wide) and a bivariate events x duration view.
+White dots are depots / stuck GPS (excluded), white rings are anomaly points. "Why are some areas empty?" in the header explains the gaps.
 
-**Layers, filters, inspector.** Toggle hexagons / long mobile segments (lines) / anomaly points, filter by segment class and duration
-class, hide anomalous events or sparse cells. Click a hexagon (or a black depot dot) to open the inspector: duration histogram,
-class breakdown, confidence, anomaly flags, a paginated event table and, for a depot / stuck-GPS coordinate, an explanation.
-A chart under the timeline shows stationary vs mobile events over time (shares or counts).
+**Linked views.** Brush the timeline docked under the map (or the detail chart below, hourly under 3 days), pick days on the calendar,
+or box-select weekday x hour cells: the map, KPIs, dead-zone list and the other charts follow. "Compare periods" colours each hexagon
+by the change of its *share* of the period's events (teal = share fell, red-orange = rose), so fleet-activity differences do not drive the picture.
+
+**Dead zones, layers, filters, inspector.** "Top dead zones" lists the 10 high-confidence r7 cells with the most outage time in the current
+selection, named by nearest town, with a weekly sparkline; click one to fly there. The sidebar toggles hexagons / long mobile segments
+(lines) / anomaly points and filters by segment class, duration class, anomalous events and sparse cells. Click a hexagon (or a white
+depot dot) to open the inspector drawer: duration histogram, class breakdown, confidence, anomaly flags, a paginated event table and,
+for a depot / stuck-GPS coordinate, an explanation. Below the fold: detail timeline, stationary vs mobile events, calendar, weekday x hour.
 
 ![overview](docs/figures/dashboard_overview.png)
 ![layers](docs/figures/dashboard_layers.png)
 ![inspector](docs/figures/dashboard_inspector.png)
 ![depot](docs/figures/dashboard_depot.png)
 ![linked views](docs/figures/dashboard_linked.png)
+![detail charts below the fold](docs/figures/dashboard_linked_below.png)
 ![period comparison](docs/figures/dashboard_compare.png)
 
 ## Repository layout

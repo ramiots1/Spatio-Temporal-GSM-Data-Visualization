@@ -1,10 +1,14 @@
 """GSM dead-zone dashboard (Plotly Dash).   Run from the repo root:  python -m dashboard.app
 
-Reads ONLY precomputed files from data/processed/ (cells_r5/r7/r9, daily, timeline_hourly, cell_hour_r7, hotspots).
-No raw data, no heavy computation at start-up: hexagon outlines are built lazily for the cells in view.
+Reads ONLY precomputed files from data/processed/ (cells_r5..r9, daily, timeline_hourly, cell_hour_r7, hotspots,
+segments, anomalies, cell_daily_r7). No raw data, no heavy computation at start-up: hexagon outlines are built lazily.
+
+Layout: a full-height map (the hero) between a collapsible filter sidebar and a "Top dead zones" panel; an inspector
+drawer slides over the panel when a hexagon is clicked; the full-history timeline (range brush) is docked under the
+map. Detail charts (hourly/daily detail, stationary vs mobile, calendar, weekday x hour) follow below the fold.
 
 Linked views share one selection kept in a dcc.Store ("sel"): a time range (brushed on a timeline or picked on the
-calendar) and a set of weekday x hour cells (picked on the heatmap). The map, KPIs and every chart read it.
+calendar) and a set of weekday x hour cells (picked on the heatmap). The map, KPIs, dead-zone list and every chart read it.
 """
 from __future__ import annotations
 
@@ -15,9 +19,9 @@ _T0 = time.time()
 
 import numpy as np  # noqa: E402
 import pandas as pd  # noqa: E402
-from dash import Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update  # noqa: E402
+from dash import ALL, Dash, Input, Output, State, ctx, dash_table, dcc, html, no_update  # noqa: E402
 
-from dashboard import charts, inspector, viz  # noqa: E402
+from dashboard import charts, geo, inspector, viz  # noqa: E402
 from dashboard.query import DUR, SEG, WEEKDAYS, Cube, Layers, class_lookup, confidence  # noqa: E402
 from src import config as C  # noqa: E402
 
@@ -28,31 +32,33 @@ FILTER_MAX_RES = 7                         # per-hour / per-class cell data exis
 CELL_COLS = ["h3", "h3_int", "lat", "lon", "event_count", "outage_minutes", "median_duration_s", "p90_duration_s",
              "distinct_active_days", "first_seen", "last_seen", "anomaly_share", "end_fallback_share",
              "confidence", "n_hotspot_events"]
+TRANSPARENT = [[0, "rgba(0,0,0,0)"], [1, "rgba(0,0,0,0)"]]
+HOVERLABEL = {"bgcolor": "#202020", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}, "align": "left"}
 
 
 # ----------------------------------------------------------------------------- data (precomputed only)
 def load():
     daily = pd.read_parquet(P / "daily.parquet")
     hot = pd.read_parquet(P / "hotspots.parquet")
-    data, breaks = {}, {}
+    data = {}
     for r in RES:
         df = pd.read_parquet(P / f"cells_r{r}.parquet", columns=CELL_COLS)
         df = df[df.event_count > 0].copy()                       # hotspot-only cells are drawn as hotspot markers
         df["mean_s"] = df.outage_minutes * 60.0 / df.event_count
-        df = df[df.mean_s > 0].reset_index(drop=True)            # log scale needs a positive mean duration
-        bx, by = viz.tertile_breaks(df.event_count), viz.tertile_breaks(df.mean_s)
-        df["xc"], df["yc"] = viz.classify(df.event_count, bx), viz.classify(df.mean_s, by)
-        df["z"] = viz.bivariate_index(df.xc, df.yc) + 0.5
+        df = df[df.mean_s > 0].reset_index(drop=True)            # log scale needs a positive value
         df["grp"] = df.confidence
-        data[r], breaks[r] = df, (bx, by)
-    return daily, hot, data, breaks
+        data[r] = df
+    return daily, hot, data
 
 
-DAILY, HOT, DATA, BREAKS = load()
+DAILY, HOT, DATA = load()
 CUBE = Cube()
 CUBE.attach(DATA)
 LAYERS = Layers(CUBE)
 COORD_DECIMALS = {5: 3, 6: 3, 7: 3, 8: 4, 9: 4}   # outline precision (r9 edge ~174 m, 4 decimals ~ 11 m)
+TOTAL = CUBE.totals(None)                          # whole-history totals: the "of total" denominators
+# ML outputs (written offline by src/ml_*.py); the dashboard works without them
+SURGES = pd.read_parquet(P / "surges.parquet") if (P / "surges.parquet").exists() else None
 
 
 def _feature(h_str: str, h_int: int, res: int) -> dict:
@@ -97,21 +103,16 @@ def _warm():
         prepare(r)
 
 
-_FIG5: list = []                           # cache of the (viewport-independent) r5 figure
+_FIG_CACHE: dict = {}                      # (res, metric) -> r5 figure (viewport-independent)
 
 
 # ----------------------------------------------------------------------------- map views: all / selection / comparison
-def _plain(res: int) -> tuple[pd.DataFrame, tuple, dict]:
-    prepare(res)
-    return DATA[res], BREAKS[res], {}
-
-
 def _cls(ck):
     return class_lookup(*ck) if ck else None
 
 
 def _window_table(res: int, rng, hw, ck):
-    """Cells re-aggregated inside the selection and class filters (r5 / r7 only). Class breaks are recomputed on it."""
+    """Cells re-aggregated inside the selection and class filters (r5-r7)."""
     prepare(res)
     W = CUBE.window(rng, hw, res, _cls(ck))
     n, dur = W["n"], W["dur_s"]
@@ -121,11 +122,9 @@ def _window_table(res: int, rng, hw, ck):
     t["mean_s"] = dur[keep] / n[keep]
     t["distinct_active_days"] = W["days"][keep]
     t["grp"] = confidence(t.event_count, t.distinct_active_days, W["data_days"])
-    bx, by = viz.tertile_breaks(t.event_count), viz.tertile_breaks(t.mean_s)
-    t["z"] = viz.bivariate_index(viz.classify(t.event_count, bx), viz.classify(t.mean_s, by)) + 0.5
     t["hov"] = [[h, int(c), round(m / 60, 1), viz.fmt_duration(ms), int(d), g]
                 for h, c, m, ms, d, g in zip(t.h3, t.event_count, t.outage_minutes * 60, t.mean_s, t.distinct_active_days, t.grp)]
-    return t, (bx, by), {"total": W["total"], "data_days": W["data_days"]}
+    return t, {"total": W["total"], "data_days": W["data_days"]}
 
 
 def _compare_table(res: int, A, B, hw, ck):
@@ -141,7 +140,7 @@ def _compare_table(res: int, A, B, hw, ck):
     sA, sB = nA[keep] / max(WA["total"], 1), nB[keep] / max(WB["total"], 1)
     t["hov"] = [[h, int(a), int(b), round(x * 100, 3), round(y * 100, 3), viz.fmt_ratio(r), round((y - x) * 100, 3)]
                 for h, a, b, x, y, r in zip(t.h3, nA[keep], nB[keep], sA, sB, l2)]
-    return t, None, {"totA": WA["total"], "totB": WB["total"], "low": int(((nA + nB) > 0).sum() - enough.sum()), "drawn": len(keep)}
+    return t, {"totA": WA["total"], "totB": WB["total"], "low": int(((nA + nB) > 0).sum() - enough.sum()), "drawn": len(keep)}
 
 
 _VIEW_CACHE: dict = {}
@@ -149,7 +148,8 @@ _VIEW_CACHE: dict = {}
 
 def view_table(view: tuple, res: int):
     if view[0] == "all":
-        return _plain(res)
+        prepare(res)
+        return DATA[res], {}
     key = (view, res)
     if key not in _VIEW_CACHE:
         if len(_VIEW_CACHE) > 8:
@@ -158,20 +158,50 @@ def view_table(view: tuple, res: int):
     return _VIEW_CACHE[key]
 
 
+_BREAKS: dict = {}
+
+
+def scale_for(tbl: pd.DataFrame, view: tuple, res: int, metric: str) -> dict:
+    """Class edges of the drawn scale. Computed on the cells that get a fill (high + medium confidence) of the whole
+    table of this resolution - not only those in view - so colours do not change while panning."""
+    key = (view, res, metric)
+    if key in _BREAKS:
+        return _BREAKS[key]
+    filled = tbl[tbl.grp != "sparse"]
+    base = filled if len(filled) else tbl
+    if metric == "biv":
+        sc = {"kind": "biv", "bx": viz.tertile_breaks(base.event_count), "by": viz.tertile_breaks(base.mean_s)}
+    else:
+        vals = viz.metric_values(metric, base.event_count, base.outage_minutes, base.distinct_active_days)
+        lo, hi, edges = viz.log_breaks(vals, C.DASH_N_CLASSES, C.DASH_CLIP_QUANTILE)
+        sc = {"kind": "seq", "metric": metric, "lo": lo, "hi": hi, "edges": edges.tolist()}
+    if len(_BREAKS) > 64:
+        _BREAKS.pop(next(iter(_BREAKS)))
+    _BREAKS[key] = sc
+    return sc
+
+
+def z_values(part: pd.DataFrame, sc: dict) -> np.ndarray:
+    if sc["kind"] == "biv":
+        return viz.bivariate_index(viz.classify(part.event_count, sc["bx"]), viz.classify(part.mean_s, sc["by"])) + 0.5
+    vals = viz.metric_values(sc["metric"], part.event_count, part.outage_minutes, part.distinct_active_days)
+    return viz.seq_class(vals, sc["edges"]) + 0.5
+
+
 # ----------------------------------------------------------------------------- figure
 def hover_template(res: int, kind: str) -> str:
     if kind == "all":
         return (f"<b>Cell %{{customdata[0]}}</b> (r{res}, ~{EDGE_KM[res]})<br>"
-                "Events: <b>%{customdata[1]:,}</b> · outage %{customdata[2]:,.1f} h<br>"
+                "Outage: <b>%{customdata[2]:,.1f} h</b> · events <b>%{customdata[1]:,}</b><br>"
                 "Duration: mean %{customdata[3]} · median %{customdata[4]} · p90 %{customdata[5]}<br>"
-                "Active days: <b>%{customdata[6]}</b><br>"
-                "Confidence: <b>%{customdata[7]}</b><br>"
-                "Anomalous %{customdata[8]:.1%} · positioned from end point %{customdata[9]:.1%}<extra></extra>")
+                "Active days: %{customdata[6]} · confidence: <b>%{customdata[7]}</b><br>"
+                "Anomalous %{customdata[8]:.1%} · positioned from end point %{customdata[9]:.1%}<br>"
+                "<i>click to inspect</i><extra></extra>")
     if kind == "win":
         return (f"<b>Cell %{{customdata[0]}}</b> (r{res}, ~{EDGE_KM[res]}) · selection only<br>"
-                "Events: <b>%{customdata[1]:,}</b> · outage %{customdata[2]:,.1f} h<br>"
-                "Mean duration: %{customdata[3]}<br>Active days in selection: <b>%{customdata[4]}</b><br>"
-                "Confidence: <b>%{customdata[5]}</b><extra></extra>")
+                "Outage: <b>%{customdata[2]:,.1f} h</b> · events <b>%{customdata[1]:,}</b><br>"
+                "Mean duration: %{customdata[3]} · active days: %{customdata[4]}<br>"
+                "Confidence: <b>%{customdata[5]}</b><br><i>click to inspect</i><extra></extra>")
     return (f"<b>Cell %{{customdata[0]}}</b> (r{res}, ~{EDGE_KM[res]})<br>"
             "Share of period A's events: <b>%{customdata[3]:.3f}%</b> (%{customdata[1]:,} events)<br>"
             "Share of period B's events: <b>%{customdata[4]:.3f}%</b> (%{customdata[2]:,} events)<br>"
@@ -179,15 +209,43 @@ def hover_template(res: int, kind: str) -> str:
             "<i>Shares, not raw counts: each period is normalised by its own total.</i><extra></extra>")
 
 
-def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on: bool = True, extra_traces: list | None = None) \
-        -> tuple[dict, int, int, str, tuple | None, dict]:
-    """-> (figure, resolution drawn, n cells drawn, note, class breaks, extras). Only cells in view are sent for r7/r9;
+def _city_trace() -> dict:
+    cities = geo.major_cities()
+    return {"type": "scattermap", "name": "cities", "mode": "markers+text", "lon": [c[2] for c in cities], "lat": [c[1] for c in cities],
+            "text": [c[0] for c in cities], "textposition": "top right", "textfont": {"size": 11, "color": "#bdbdbd"},
+            "marker": {"size": 4, "color": "#bdbdbd"}, "hoverinfo": "skip", "showlegend": False}
+
+
+def _hot_traces() -> list[dict]:
+    if not len(HOT):
+        return []
+    return [{"type": "scattermap", "name": "hotspot", "mode": "markers", "lon": HOT.lon.tolist(), "lat": HOT.lat.tolist(),
+             "customdata": [[lo, la, int(n), int(d), float(sh)] for lo, la, n, d, sh in zip(HOT.lon, HOT.lat, HOT.n_events, HOT.n_days, HOT.stuck_share)],
+             "marker": {"size": 9, "color": "#ffffff"}, "hovertemplate": "%{text}<br><i>click to inspect</i><extra></extra>",
+             "text": [f"<b>Depot / stuck-GPS point</b> (excluded from the hexagons)<br>{n:,} events · seen on {d} days · {s:.0%} with start = end"
+                      for n, d, s in zip(HOT.n_events, HOT.n_days, HOT.stuck_share)]}]
+
+
+def _focus_trace(focus: dict | None) -> list[dict]:
+    """White outline around the hexagon open in the inspector."""
+    if not focus or focus.get("kind") != "cell":
+        return []
+    f = _feature(focus["h3"], int(focus["h3"], 16), focus["res"])      # the int64 id does not survive JSON in the browser
+    return [{"type": "choroplethmap", "name": "focus", "showscale": False, "geojson": {"type": "FeatureCollection", "features": [f]},
+             "locations": [focus["h3"]], "z": [0], "zmin": 0, "zmax": 1, "colorscale": TRANSPARENT,
+             "marker": {"line": {"width": 3, "color": "#ffffff"}}, "hoverinfo": "skip"}]
+
+
+def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on: bool = True, extra_traces: list | None = None,
+                metric: str = C.DASH_DEFAULT_METRIC, focus: dict | None = None, cam: dict | None = None, view_zoom: float | None = None) \
+        -> tuple[dict, int, int, str, dict | None, dict]:
+    """-> (figure, resolution drawn, n cells drawn, note, scale, extras). Only cells in view are sent for r6-r9;
     if the view holds more than DASH_MAX_CELLS hexagons a coarser resolution is drawn instead."""
     note = ""
     if view[0] != "all" and res > FILTER_MAX_RES:
-        res, note = FILTER_MAX_RES, f" · filtered views go down to r{FILTER_MAX_RES} (per-hour cell data are precomputed at r7): showing r7"
+        res, note = FILTER_MAX_RES, f" · filtered views go down to r{FILTER_MAX_RES}"
     while True:
-        tbl, breaks, extra = view_table(view, res)
+        tbl, extra = view_table(view, res)
         if bounds is not None and res != min(RES):
             x0, y0, x1, y1 = viz.pad_bounds(bounds)
             sub = tbl[(tbl.lon >= x0) & (tbl.lon <= x1) & (tbl.lat >= y0) & (tbl.lat <= y1)]
@@ -195,136 +253,196 @@ def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on:
             sub = tbl
         if len(sub) <= C.DASH_MAX_CELLS or res == min(RES):
             break
-        note = f" · r{res} would need {len(sub):,} hexagons here, showing a coarser resolution: zoom in for r{res}"
+        note = f" · too many r{res} hexagons here ({len(sub):,}): zoom in"
         res = max(r for r in RES if r < res)
-    if view[0] == "all":
-        sub = DATA[res].loc[sub.index]                              # same rows, now with feat / hov columns
     cmp_ = view[0] == "cmp"
-    colorscale = viz.diverging_colorscale() if cmp_ else viz.discrete_colorscale()
-    opac = {"cmp": 0.9} if cmp_ else C.DASH_OPACITY
+    sc = None if cmp_ else scale_for(tbl, view, res, metric)
     data = []                                                      # plain dicts: skips plotly's slow per-point validation
-    for grp in ("cmp",) if cmp_ else ("sparse", "medium", "high"):  # faintest first so solid cells sit on top
-        part = sub[sub.grp == grp]
-        if part.empty or not hex_on or (grp == "sparse" and not show_sparse):
-            continue
-        data.append({
-            "type": "choroplethmap", "name": grp, "showscale": False, "zmin": 0, "zmax": 7 if cmp_ else 9, "colorscale": colorscale,
-            "geojson": {"type": "FeatureCollection", "features": part.feat.tolist()},
-            "locations": part.h3.tolist(), "z": part.z.round(1).tolist(),
-            "marker": {"opacity": opac[grp], "line": {"width": 0.6, "color": "#101010"}},
-            "customdata": part.hov.tolist(), "hovertemplate": hover_template(res, view[0])})
+    drawn = 0
+    if hex_on:
+        groups = ("cmp",) if cmp_ else (("sparse",) if show_sparse else ()) + ("medium", "high")
+        for grp in groups:                                         # sparse outlines first, solid cells on top
+            part = sub[sub.grp == grp]
+            if part.empty:
+                continue
+            drawn += len(part)
+            tr = {"type": "choroplethmap", "name": grp, "showscale": False,
+                  "geojson": {"type": "FeatureCollection", "features": part.feat.tolist()}, "locations": part.h3.tolist(),
+                  "customdata": part.hov.tolist(), "hovertemplate": hover_template(res, view[0])}
+            if grp == "sparse":                                    # uncertain, not "low": outline only, no fill
+                col, w = C.DASH_SPARSE_OUTLINE
+                tr.update({"z": [0] * len(part), "zmin": 0, "zmax": 1, "colorscale": TRANSPARENT, "marker": {"line": {"width": w, "color": col}}})
+            elif cmp_:
+                tr.update({"z": part.z.round(1).tolist(), "zmin": 0, "zmax": len(viz.DIVERGING), "colorscale": viz.diverging_colorscale(),
+                           "marker": {"opacity": 0.92, "line": {"width": 0.5, "color": "#101010"}}})
+            else:
+                biv = sc["kind"] == "biv"
+                tr.update({"z": np.round(z_values(part, sc), 1).tolist(), "zmin": 0, "zmax": 9 if biv else viz.N_SEQ,
+                           "colorscale": viz.discrete_colorscale() if biv else viz.seq_colorscale(),
+                           "marker": {"opacity": C.DASH_OPACITY[grp], "line": {"width": 0.5, "color": "#101010"}}})
+            data.append(tr)
     data += extra_traces or []
-    if len(HOT):
-        data.append({
-            "type": "scattermap", "name": "hotspot", "mode": "markers", "lon": HOT.lon.tolist(), "lat": HOT.lat.tolist(),
-            "customdata": [[lo, la, int(n), int(d), float(sh)] for lo, la, n, d, sh in zip(HOT.lon, HOT.lat, HOT.n_events, HOT.n_days, HOT.stuck_share)],
-            "marker": {"size": 10, "color": "#ffffff"}, "hovertemplate": "%{text}<br><i>click to inspect</i><extra></extra>",
-            "text": [f"<b>Repeated-coordinate hotspot</b> (depot / stuck GPS)<br>{n:,} events excluded from cell counts · "
-                     f"seen on {d} days · {s:.0%} with start = end" for n, d, s in zip(HOT.n_events, HOT.n_days, HOT.stuck_share)]})
+    data += _focus_trace(focus) + _hot_traces()
     lat, lon, zoom = C.DASH_INIT_VIEW
+    if cam:
+        lat, lon, zoom = cam["lat"], cam["lon"], cam["zoom"]
+    if (view_zoom if view_zoom is not None else zoom) < C.DASH_CITY_LABEL_MAX_ZOOM:
+        data.append(_city_trace())
     fig = {"data": data, "layout": {
         "map": {"style": C.DASH_BASEMAP, "center": {"lat": lat, "lon": lon}, "zoom": zoom},
-        "margin": {"l": 0, "r": 0, "t": 0, "b": 0}, "showlegend": False, "uirevision": "keep-view",
-        "hoverlabel": {"bgcolor": "#262626", "bordercolor": "#3a3a3a", "font": {"size": 12, "color": "#f0f0f0"}, "align": "left"}}}
-    drawn = int((~((sub.grp == "sparse") & (not show_sparse))).sum()) if not cmp_ else len(sub)
-    return fig, res, (drawn if hex_on else 0), note, breaks, extra
+        "margin": {"l": 0, "r": 0, "t": 0, "b": 0}, "showlegend": False, "uirevision": f"cam{(cam or {}).get('n', 0)}",
+        "hoverlabel": HOVERLABEL}}
+    return fig, res, drawn, note, sc, extra
 
 
-# ----------------------------------------------------------------------------- legend
+# ----------------------------------------------------------------------------- legend (one line + "?" popover)
 def tip(text: str) -> html.Span:
-    return html.Span("ⓘ", className="tip", **{"data-tip": text})
+    return html.Span("i", className="tip", tabIndex=0, role="note", **{"data-tip": text, "aria-label": text})
 
 
 CMP_TIP = ("Each hexagon is coloured by its SHARE of the period's located events (cell events / all events of that period), "
-           "not by raw counts. A fleet that is busier or has more days with data in one period would otherwise make every "
-           "hexagon look 'worse'. Green = the hexagon holds a larger share of period B than of period A; purple = a smaller share. "
-           f"Ratios use +{C.CMP_PSEUDO_EVENTS} pseudo-events per side, and hexagons with fewer than {C.CMP_MIN_EVENTS} events in A+B are not coloured.")
+           "not by raw counts: a busier fleet or more days with data in one period would otherwise make every hexagon look "
+           "'worse'. Red-orange = the hexagon holds a larger share of period B than of A (worse); teal = a smaller share (improved). "
+           f"Ratios use +{C.CMP_PSEUDO_EVENTS} pseudo-events per side; hexagons with fewer than {C.CMP_MIN_EVENTS} events in A+B are not drawn.")
 
 
-def layer_legend(info: dict) -> list:
-    out = []
+def popover(label, children, cls="", title=None) -> html.Details:
+    """Keyboard-accessible popover (native <details>: Enter / Space toggles it)."""
+    return html.Details([html.Summary(label, title=title, className="pop-btn"), html.Div(children, className="pop-body")],
+                        className=f"pop {cls}".strip())
+
+
+def surge_key() -> list:
+    """Timeline legend entry for the surge markers (model estimate) + its explanation."""
+    if SURGES is None:
+        return []
+    n = int(SURGES.is_surge.sum())
+    return [html.Span([html.I(className="k-surge"), f"outage surge ({n} days) · model estimate"], className="hint key"),
+            popover("?", [
+                html.P([html.B("Outage surge"), " = a day whose total outage time is far above what is normal for that weekday."]),
+                html.P(f"Expected = median of the same weekday over the previous {C.SURGE_LOOKBACK_WEEKS} weeks (days without a file "
+                       f"ignored, at least {C.SURGE_MIN_HISTORY} needed). Surge when (actual - expected) / (1.4826 x MAD) > {C.SURGE_Z:g}. "
+                       "Weekday-aware because Fridays and Saturdays have far fewer vehicles."),
+                html.P("Holidays and the near-empty files of 9-16 Dec 2023 are never used as reference days. The 'driver' says whether "
+                       "the extra time came from more events or longer events. Click a marker to show that day on the map."),
+                html.P("Fleet-wide signal: a surge can simply mean more vehicles were driving, not worse coverage.", className="muted"),
+            ], cls="pop-up", title="How surges are detected")]
+
+
+SURGE_KEY = surge_key()
+
+
+def _layer_keys(info: dict) -> tuple[list, list]:
+    """(inline keys, popover paragraphs) for the line and anomaly layers."""
+    keys, more = [], []
     if "seg" in info:
         i = info["seg"]
         if i.get("hidden"):
-            out.append(html.Div("Lines hidden: the 'mobile_long' class is switched off.", className="unk"))
+            more.append(html.P("Long-segment lines are hidden: the 'mobile long' class is switched off."))
         else:
-            out.append(html.H4("Mobile segments (start → end)", className="lh"))
-            out.append(html.Div([html.Div([html.Span(className="ln", style={"background": c}), html.Span(l)], className="lnrow")
-                                 for c, l in zip(viz.LINE_RAMP, viz.segment_bin_labels())], className="lnbox"))
-            out.append(html.Div(f"{i['n']:,} in view" + (f", {i['shown']:,} drawn (fixed random sample)" if i["shown"] < i["n"] else ""), className="ybrk"))
+            keys.append(html.Span([html.I(className="k-line"), "long segment"], className="key"))
+            more.append(html.Div([html.H5("Long mobile segments (start → end)"),
+                                  html.Div([html.Span([html.I(className="k-line", style={"background": c}), l], className="key")
+                                            for c, l in zip(viz.LINE_RAMP, viz.segment_bin_labels())], className="keyrow"),
+                                  html.P(f"{i['n']:,} in view" + (f", {i['shown']:,} drawn (fixed random sample): line density is not event density."
+                                                                   if i["shown"] < i["n"] else "."))]))
     if "ano" in info:
         i = info["ano"]
         if i.get("hidden"):
-            out.append(html.Div("Anomaly points hidden ('hide anomalous' is on).", className="unk"))
+            more.append(html.P("Anomaly points are hidden ('Hide anomalous' is on)."))
         else:
-            out.append(html.H4("Anomaly points by rule", className="lh"))
-            for f, c in viz.FLAG_COLORS.items():
-                if not i["counts"].get(f):
-                    continue
-                out.append(html.Div([html.Span(className="d", style={"background": c, "border": "1px solid #555"}), html.Span(f"{f}: {i['counts'].get(f, 0):,}")], className="unk"))
-            out.append(html.Div("rules with no located event in view are not listed", className="ybrk"))
-            out.append(html.Div(f"{i['n']:,} located in view" + (f", {i['shown']:,} drawn" if i["shown"] < i["n"] else ""), className="ybrk"))
-    return out
+            keys.append(html.Span([html.I(className="k-ring"), "anomaly"], className="key"))
+            rules = ", ".join(f"{f} {c:,}" for f, c in sorted(i["counts"].items(), key=lambda x: -x[1]))
+            more.append(html.Div([html.H5("Anomaly points (white rings)"),
+                                  html.P(f"{i['n']:,} located in view" + (f", {i['shown']:,} drawn" if i["shown"] < i["n"] else "") +
+                                         f". First rule that fired: {rules or 'none'}. A ring marks where the GPS CLAIMED to be, not a dead zone.")]))
+    return keys, more
 
 
-def legend(res: int, breaks, kind: str, extra: dict, info: dict | None = None, hex_on: bool = True) -> html.Div:
-    lay = layer_legend(info or {})
-    if not hex_on:
-        return html.Div([html.H4("Layers"), *lay], className="legend") if lay else html.Div()
-    if kind == "cmp":
-        names = ["x1/4 or less", "", "", "≈ same", "", "", "x4 or more"]
-        sw = [html.Div(className="sw", style={"background": c}) for c in viz.DIVERGING]
-        scale = html.Div(sw, className="dv")
-        lab = html.Div([html.Span("share fell in B"), html.Span("≈ same"), html.Span("share rose in B")], className="dvl")
-        brk = html.Div(f"Classes of the share ratio B/A: ≤1/4 · 1/4–1/2 · 1/2–1/1.4 · ±1.4× · 1.4–2× · 2–4× · >4×", className="ybrk")
-        unk = html.Div([html.Span(className="c"), html.Span(f"no colour = fewer than {C.CMP_MIN_EVENTS} events in A+B: unknown, not 'unchanged'")], className="unk")
-        return html.Div([html.H4(["Change of share · B vs A · ", f"r{res} ", tip(CMP_TIP)]), scale, lab, brk, unk, *lay], className="legend")
-    (bx0, bx1), (by0, by1) = breaks
-    kids = [html.Div("mean duration  →", className="ylab")]
-    names_y = ["short", "medium", "long"]
-    for yi in (2, 1, 0):
-        for xi in range(3):
-            kids.append(html.Div(className="sw", style={"background": viz.PALETTE[yi][xi], "gridColumn": xi + 2, "gridRow": 3 - yi},
-                                 title=f"{['few', 'some', 'many'][xi]} events · {names_y[yi]} mean duration"))
-    for xi, t in enumerate(["few", "", "many"]):
-        kids.append(html.Div(t, className="tick", style={"gridColumn": xi + 2, "gridRow": 4}))
-    kids.append(html.Div("events per cell  →", className="xlab", style={"gridColumn": "2 / span 3", "gridRow": 5}))
-    f = viz.fmt_count
-    scope = "tertiles of the current selection" if kind == "win" else "tertiles, log scale"
-    brk = html.Div([html.Div(f"Events ({scope}): ≤ {f(bx0)} · {f(bx0)}–{f(bx1)} · > {f(bx1)}"),
-                    html.Div(f"Mean duration: ≤ {viz.fmt_duration(by0)} · {viz.fmt_duration(by0)}–{viz.fmt_duration(by1)} · > {viz.fmt_duration(by1)}")],
-                   className="ybrk")
+def legend(res: int, sc: dict | None, kind: str, extra: dict, info: dict | None = None, hex_on: bool = True) -> html.Div:
+    keys, more = _layer_keys(info or {})
     hi, me = C.CONF_HIGH, C.CONF_MEDIUM
-    conf = [html.Div([html.Span(className="c", style={"opacity": C.DASH_OPACITY["high"]}), html.Span(f"high (≥{hi[0]} ev., ≥{hi[1]} days)")], className="conf"),
-            html.Div([html.Span(className="c", style={"opacity": C.DASH_OPACITY["medium"]}), html.Span(f"medium (≥{me[0]} ev., ≥{me[1]} days)")], className="conf"),
-            html.Div([html.Span(className="c", style={"opacity": C.DASH_OPACITY["sparse"]}), html.Span("sparse: faded, read with care")], className="conf")]
-    unk = html.Div([html.Span(className="c"), html.Span("no hexagon = UNKNOWN, not healthy")], className="unk")
-    hot = html.Div([html.Span(className="d"), html.Span("depot / stuck-GPS point (excluded)")], className="unk")
-    title = f"Events × mean duration · r{res}" + (" · selection" if kind == "win" else "")
-    return html.Div([html.H4(title), html.Div(kids, className="bv"), brk, *conf, unk, hot, *lay], className="legend")
+    common = [html.Span([html.I(className="k-sparse"), "outline = sparse"], className="key"),
+              html.Span([html.I(className="k-none"), "no hexagon = unknown"], className="key"),
+              html.Span([html.I(className="k-dot"), "depot"], className="key")]
+    conf_p = html.P(f"Confidence: filled = at least {me[0]} events on {me[1]} distinct days (solid at {hi[0]} events on {hi[1]} days). "
+                    "Cells below that are drawn as an OUTLINE without fill: the value is uncertain, not low. "
+                    "No hexagon = no logged event: good coverage or no vehicle passed - unknown, never healthy.")
+    depot_p = html.P("White dots = repeated-coordinate points (depots / GPS stuck on its last fix). Their events are excluded from every hexagon.")
+    if not hex_on:
+        if not keys:
+            return html.Div()
+        return html.Div([html.Div(keys, className="keys"), popover("?", more, "right", "How to read the map")], className="legend")
+    if kind == "cmp":
+        ramp = html.Div([html.Span("share fell · better", className="end"), html.Div([html.I(style={"background": c}) for c in viz.DIVERGING], className="ramp"),
+                         html.Span("rose · worse", className="end")], className="scale")
+        body = [html.H5(f"Change of share, B vs A · r{res}"), html.P(CMP_TIP),
+                html.P("Classes of the share ratio B/A: ≤1/4 · 1/4–1/2 · 1/2–1/1.4 · within ×1.4 (dark grey) · 1.4–2× · 2–4× · >4×."), depot_p, *more]
+        return html.Div([ramp, html.Div([html.Span([html.I(className="k-none"), f"no hexagon = < {C.CMP_MIN_EVENTS} events or none"], className="key"),
+                                         common[2], *keys], className="keys"),
+                         popover("?", body, "right", "How to read the map")], className="legend")
+    if sc["kind"] == "biv":
+        (bx0, bx1), (by0, by1) = sc["bx"], sc["by"]
+        grid = html.Div([html.I(style={"background": viz.PALETTE[2 - yi][xi]}) for yi in range(3) for xi in range(3)], className="biv")
+        scale = html.Div([grid, html.Span(["events →", html.Br(), "duration ↑"], className="end")], className="scale")
+        body = [html.H5(f"Advanced: events × mean duration · r{res}"),
+                html.P("Columns: number of events (purple grows to the right). Rows: mean outage duration (orange grows upwards). "
+                       "Lightness rises with both, so the brightest hexagons have many AND long outages."),
+                html.P(f"Events (tertiles): ≤ {viz.fmt_count(bx0)} · {viz.fmt_count(bx0)}–{viz.fmt_count(bx1)} · > {viz.fmt_count(bx1)}. "
+                       f"Mean duration: ≤ {viz.fmt_duration(by0)} · {viz.fmt_duration(by0)}–{viz.fmt_duration(by1)} · > {viz.fmt_duration(by1)}."),
+                conf_p, depot_p, *more]
+        return html.Div([scale, html.Div(common + keys, className="keys"), popover("?", body, "right", "How to read the map")], className="legend")
+    m = sc["metric"]
+    label, _ = viz.METRICS[m]
+    f = lambda v: viz.fmt_metric(m, v)  # noqa: E731
+    ramp = html.Div([html.Span(f(sc["lo"]), className="end"), html.Div([html.I(style={"background": c}) for c in viz.SEQ7], className="ramp"),
+                     html.Span(f"≥ {f(sc['hi'])}", className="end")], className="scale", title=label)
+    edges = [sc["lo"]] + sc["edges"] + [sc["hi"]]
+    cls_txt = " · ".join(f"{f(a)}–{f(b)}" for a, b in zip(edges[:-1], edges[1:]))
+    defs = {"outage": "sum of the outage durations of the cell's events (= events × mean duration)",
+            "events": "number of logged signal drops in the cell", "mean": "mean outage duration of the cell's events",
+            "rate": "events divided by the number of distinct days with at least one event in the cell"}
+    body = [html.H5(f"{label} · r{res} (~{EDGE_KM[res]})" + (" · selection" if kind == "win" else "")),
+            html.P(f"{label}: {defs[m]}. Colour = 7 classes of equal width on a log scale from the minimum to the 99th percentile "
+                   "of the filled cells; the top class also holds everything above it. Brighter = more."),
+            html.P(f"Classes: {cls_txt} (top class: ≥ {f(sc['hi'])})."), conf_p, depot_p, *more]
+    return html.Div([html.Span(label, className="mname"), ramp, html.Div(common + keys, className="keys"),
+                     popover("?", body, "right", "How to read the map")], className="legend")
 
 
 # ----------------------------------------------------------------------------- KPIs / notes
 def _card(label, value, note, extra=None):
-    return html.Div([html.Div(label, className="l"), html.Div(value, className="v"), html.Div(note, className="n"), *(extra or [])], className="kpi")
+    return html.Div([html.Div(label, className="l"), html.Div([html.Span(value, className="v"), html.Span(note, className="n")], className="vl"),
+                     *(extra or [])], className="kpi")
 
 
-def kpis_explore(t: dict, scope: str) -> html.Div:
-    n = max(t["events"], 1)
+def _pct(x, tot):
+    if not tot:
+        return ""
+    return "whole history" if abs(x - tot) < 0.5e-3 * tot else f"{x / tot:.1%} of total"
+
+
+def kpis_explore(t: dict, filt: dict | None = None, scoped: bool = False) -> html.Div:
+    """t: totals of the time/hour selection. filt: class-filtered totals (located events only) or None."""
+    ev, out_h = (filt["total"], filt["dur_total"] / 3600) if filt else (t["events"], t["outage_h"])
+    anom = filt["anomalous"] if filt else t["anomalous"]
+    mean_min = out_h * 60 / ev if ev else float("nan")
     return html.Div([
-        _card("Events", f"{t['events']:,.0f}", f"unique events {scope}; depot/stuck-GPS points excluded"),
-        _card("Outage hours", f"{t['outage_h']:,.0f} h", f"time below 30% signal {scope}"),
-        _card("Unlocated events", f"{t['unlocated'] / n:.2%}", f"{t['unlocated']:,.0f} events not on the map"),
-        _card("Flagged anomalous", f"{t['anomalous'] / n:.2%}", f"{t['anomalous']:,.0f} events with a GPS/duration anomaly"),
-        _card("Days with data", f"{t['days_data']} / {t['days_total']}", f"{t['days_total'] - t['days_data']} days have no file (no data, not 0)"),
+        _card("Events", f"{ev:,.0f}", _pct(ev, TOTAL["events"]),
+              [html.Div("located events matching the class filters" if filt else ("unique events in the selection" if scoped else "unique events, depots excluded"),
+                        className="s")]),
+        _card("Outage time", f"{out_h:,.0f} h", _pct(out_h, TOTAL["outage_h"]), [html.Div("time below 30% signal", className="s")]),
+        _card("Mean outage", f"{mean_min:.1f} min" if ev else "n/a", "per event", [html.Div(f"whole history: {TOTAL['outage_h'] * 60 / TOTAL['events']:.1f} min", className="s")]),
+        _card("Flagged anomalous", f"{anom / ev:.2%}" if ev else "n/a", f"{anom:,.0f} events", [html.Div("GPS / duration rule fired", className="s")]),
+        _card("Days with data", f"{t['days_data']} / {t['days_total']}", "in range",
+              [html.Div(f"{t['days_total'] - t['days_data']} without a file: no data, not 0", className="s")]),
     ], className="kpis")
 
 
 def _delta(a: float, b: float, pct_points=False) -> html.Span:
     if pct_points:
-        d = (b - a) * 100
-        return html.Span(f"{d:+.2f} pt", className="dl")
-    if a <= 0:
+        return html.Span(f"{(b - a) * 100:+.2f} pt", className="dl")
+    if not a or a <= 0:
         return html.Span("n/a", className="dl")
     return html.Span(f"{(b - a) / a:+.1%}", className="dl")
 
@@ -333,35 +451,45 @@ def kpis_compare(ta: dict, tb: dict) -> html.Div:
     def per_day(t, k):
         return t[k] / t["days_data"] if t["days_data"] else float("nan")
     rows = [
-        ("Events per day with data", lambda t: per_day(t, "events"), lambda v: f"{v:,.0f}", False),
-        ("Outage hours per day with data", lambda t: per_day(t, "outage_h"), lambda v: f"{v:,.0f} h", False),
-        ("Mean outage per event", lambda t: t["outage_h"] * 60 / t["events"] if t["events"] else float("nan"), lambda v: f"{v:.1f} min", False),
+        ("Events / day with data", lambda t: per_day(t, "events"), lambda v: f"{v:,.0f}", False),
+        ("Outage h / day with data", lambda t: per_day(t, "outage_h"), lambda v: f"{v:,.0f} h", False),
+        ("Mean outage", lambda t: t["outage_h"] * 60 / t["events"] if t["events"] else float("nan"), lambda v: f"{v:.1f} min", False),
         ("Unlocated events", lambda t: t["unlocated"] / t["events"] if t["events"] else float("nan"), lambda v: f"{v:.2%}", True),
         ("Flagged anomalous", lambda t: t["anomalous"] / t["events"] if t["events"] else float("nan"), lambda v: f"{v:.2%}", True),
     ]
     cards = []
     for label, f, fmt, pp in rows:
         a, b = f(ta), f(tb)
-        cards.append(_card(label, [html.Span("B ", className="ab b"), fmt(b)], [html.Span("A ", className="ab a"), fmt(a), " · change ", _delta(a, b, pp)]))
+        cards.append(_card(label, [html.Span("B", className="ab b"), fmt(b)], ["change ", _delta(a, b, pp)],
+                           [html.Div([html.Span("A", className="ab a"), fmt(a)], className="s")]))
     return html.Div(cards, className="kpis")
 
 
 def notes(t: dict, who: str = "") -> html.Div:
-    """The 'no location' sentence for the current selection + the standing explanation of the colours."""
+    """The 'no location' facts for the current selection (shown in the 'Why are some areas empty?' popover)."""
     n_ev, unloc = t["events"], t["unlocated"]
     if t.get("data_hours", 1) == 0:
-        return html.Div(html.Div([html.B("No data in this selection."), " The days or hours you picked have no file (or none of the "
-                                  "selected weekday-hours): this is unknown, not zero events."], className="warn"), className="notes")
+        return html.P([html.B("No data in this selection: "), "the days or hours you picked have no file. Unknown, not zero events."])
     r5 = DATA[5]
     n_end = float((r5.event_count * r5.end_fallback_share).sum())
     N = DAILY.n_events.sum()
     return html.Div([
-        html.Div([html.B(f"{unloc:,.0f} events ({unloc / max(n_ev, 1):.2%}) have no location and are not on the map{who}."),
-                  f" Over the whole history a further {n_end:,.0f} events ({n_end / N:.1%}) have no start coordinate and are drawn at their end point."],
-                 className="warn"),
-        html.Div("Colour = event count (brightness: brighter = more events) × mean outage duration (blue short → grey → amber long), both on log "
-                 "scales. Hexagons with few active days are faded; areas without a hexagon have no logged events: unknown, not healthy."),
-    ], className="notes")
+        html.P([html.B(f"{unloc:,.0f} events ({unloc / max(n_ev, 1):.2%}){who} have no location"), " and cannot be on the map."]),
+        html.P(f"Over the whole history a further {n_end:,.0f} events ({n_end / N:.1%}) have no start coordinate and are drawn at their end point."),
+    ])
+
+
+WHY_EMPTY = [
+    html.H5("Why are some areas empty?"),
+    html.P([html.B("Only drops below 30% signal are logged."), " A hexagon means at least one vehicle logged a drop there."]),
+    html.P([html.B("No hexagon = unknown, never healthy:"), " either the coverage was fine, or no vehicle of the fleet passed. "
+            "The data cannot tell these apart, so no colour on the map means 'good'."]),
+    html.P([html.B("Outlined hexagons"), f" have too few events or days (below {C.CONF_MEDIUM[0]} events on {C.CONF_MEDIUM[1]} days) "
+            "to trust their value: uncertain, not low."]),
+    html.P([html.B("Missing days:"), " October–November 2023 (and 15 Dec 2023) have no file. The timeline shows them hatched as "
+            "'no data', never as zero."]),
+    html.P([html.B("White dots"), " are depots or GPS units stuck on their last fix: excluded from every hexagon."]),
+]
 
 
 # ----------------------------------------------------------------------------- filters and map layers
@@ -418,14 +546,15 @@ def layer_traces(bounds, view: tuple, fl: dict, layers) -> tuple[list, dict]:
         else:
             df, n, counts = LAYERS.anomalies(hmask, pb, C.MAX_ANOMALY_POINTS)
             info["ano"] = {"n": n, "shown": len(df), "counts": counts}
-            for flag, color in viz.FLAG_COLORS.items():
-                part = df[df.flag == flag]
-                if part.empty:
-                    continue
-                traces.append({"type": "scattermap", "mode": "markers", "name": flag, "lon": part.lon.round(5).tolist(), "lat": part.lat.round(5).tolist(),
-                               "marker": {"size": 7 if flag == "speed_gt_max" else 11, "color": color}, "showlegend": False,
-                               "text": [f"<b>{flag}</b><br>duration {viz.fmt_duration(d)}" + (f" · implied speed {v:,.0f} km/h" if v == v else "")
-                                        for d, v in zip(part.duration_s, part.implied_speed_kmh)], "hovertemplate": "%{text}<extra></extra>"})
+            if len(df):
+                lon, lat = df.lon.round(5).tolist(), df.lat.round(5).tolist()
+                text = [f"<b>Anomaly: {f}</b><br>duration {viz.fmt_duration(d)}" + (f" · implied speed {v:,.0f} km/h" if v == v else "")
+                        for f, d, v in zip(df.flag, df.duration_s, df.implied_speed_kmh)]
+                # one marker style for every rule: a white ring (white disc + dark core), never a colour of the fill scale
+                traces.append({"type": "scattermap", "mode": "markers", "name": "anomaly", "lon": lon, "lat": lat, "showlegend": False,
+                               "marker": {"size": 8, "color": viz.ANOMALY_RING}, "text": text, "hovertemplate": "%{text}<extra></extra>"})
+                traces.append({"type": "scattermap", "mode": "markers", "name": "anomaly-core", "lon": lon, "lat": lat, "showlegend": False,
+                               "marker": {"size": 4.5, "color": "#141414"}, "hoverinfo": "skip"})
     return traces, info
 
 
@@ -481,6 +610,52 @@ def describe_range(rng) -> str:
     return f"{ta:%d %b %Y} → {tb:%d %b %Y} ({(b - a) // 24} days)"
 
 
+# ----------------------------------------------------------------------------- top dead zones
+_SPARK: dict = {}
+
+
+def sparklines(cells: list[int]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
+    """Weekly outage hours of r7 cells over the full history (DuckDB on cell_daily_r7) and a per-week 'has data' flag."""
+    need = [c for c in cells if c not in _SPARK]
+    n_weeks = -(-CUBE.n_days // 7)
+    if need:
+        con = inspector.connect()
+        ids = ",".join(str(int(c)) for c in need)
+        df = con.execute(f"SELECT h3_int, date, outage_minutes FROM '{(P / 'cell_daily_r7.parquet').as_posix()}' WHERE h3_int IN ({ids})").df()
+        day = ((pd.to_datetime(df.date) - CUBE.origin) / pd.Timedelta(days=1)).astype(int).to_numpy()
+        for c in need:
+            k = df.h3_int.to_numpy() == c
+            _SPARK[c] = np.bincount(day[k] // 7, df.outage_minutes.to_numpy()[k] / 60.0, n_weeks)
+    week_has = np.add.reduceat(CUBE.day_has.astype(int), np.arange(0, CUBE.n_days, 7)) > 0
+    return {c: (_SPARK[c], week_has) for c in cells}
+
+
+def top_dead_zones(view: tuple) -> tuple[pd.DataFrame, str]:
+    """The TOP_DZ_N r7 cells with the most outage time among high-confidence cells, in the current time / hour / class
+    selection. Compare mode ranks period B."""
+    if view[0] == "cmp":
+        view, scope = ("win", view[2], view[3], view[4]), "period B"
+    else:
+        scope = "full history" if view[0] == "all" else "selection"
+    tbl, _ = view_table(view, C.TOP_DZ_RES)
+    t = tbl[tbl.grp.isin(C.TOP_DZ_CONFIDENCE)].nlargest(C.TOP_DZ_N, "outage_minutes")
+    return t, scope
+
+
+def dz_row(rank: int, r: pd.Series, spark: tuple[np.ndarray, np.ndarray]) -> html.Button:
+    w, has = spark
+    top = max(float(w.max()), 1e-9)
+    bars = [html.I(className="nd" if not h else None, style={"height": f"{max(4, 100 * v / top):.0f}%"} if h else None) for v, h in zip(w, has)]
+    return html.Button([
+        html.Span(f"{rank}", className="rk"),
+        html.Span([html.Span(geo.place_name(r.lat, r.lon), className="nm"),
+                   html.Span(f"{r.event_count:,.0f} ev · {int(r.distinct_active_days)} d · mean {viz.fmt_duration(r.mean_s)}", className="sb",
+                             title=f"{r.event_count:,.0f} events on {int(r.distinct_active_days)} days, mean outage {viz.fmt_duration(r.mean_s)}")], className="tx"),
+        html.Span([html.Span(f"{r.outage_minutes / 60:,.0f} h", className="val"), html.Span(bars, className="spark", title="weekly outage hours, full history (hatched = no data)")],
+                  className="rt"),
+    ], id={"type": "dz", "h3": r.h3}, className="dz", n_clicks=0, title=f"Fly to {r.h3} and inspect it")
+
+
 # ----------------------------------------------------------------------------- layout
 app = Dash(__name__, title="GSM Dead-Zone Explorer · HAICK 2026")
 
@@ -489,10 +664,10 @@ def _graph(id_, h, **kw):
     return dcc.Graph(id=id_, style={"height": f"{h}px"}, config={"displaylogo": False, "displayModeBar": False, **kw}, figure={"data": [], "layout": {}})
 
 
-def pills(id_, options, value, multi=False, **kw):
-    """Checklist / RadioItems rendered as rounded toggle pills (see .pills in assets/style.css)."""
+def pills(id_, options, value, multi=False, cls="pills", **kw):
+    """Checklist / RadioItems rendered as toggle pills (see .pills in assets/style.css); native inputs, so keyboard-usable."""
     comp = dcc.Checklist if multi else dcc.RadioItems
-    return comp(id=id_, options=options, value=value, inline=True, className="pills", **kw)
+    return comp(id=id_, options=options, value=value, inline=True, className=cls, **kw)
 
 
 def card(children, cls="", **kw):
@@ -504,126 +679,154 @@ def card_head(title, *right, sub=None):
                      html.Div(list(right), className="ch-r")], className="card-head")
 
 
-_have, _total = int(DAILY.has_file.sum()), len(DAILY)
+def section(title, children, open_=True, id_=None, **kw):
+    return html.Details([html.Summary(title), html.Div(children, className="sec-body")], open=open_, className="sec",
+                        **({"id": id_} if id_ else {}), **kw)
+
+
+def date_range(id_, a, b):
+    return dcc.DatePickerRange(id=id_, start_date=a, end_date=b, min_date_allowed=CUBE.origin.date(), max_date_allowed=CUBE.dates[-1].date(),
+                               display_format="DD MMM YY", minimum_nights=0, className="dpr")
+
+
+SIDEBAR = html.Aside([
+    section("Compare periods", [
+        html.Div([html.Span("A", className="ab a"), date_range("pa", *C.CMP_DEFAULT_A)], className="prow"),
+        html.Button("A ← brushed range", id="set-a", n_clicks=0, className="btn sm"),
+        html.Div([html.Span("B", className="ab b"), date_range("pb", *C.CMP_DEFAULT_B)], className="prow"),
+        html.Button("B ← brushed range", id="set-b", n_clicks=0, className="btn sm"),
+        html.P(["Map = change of each cell's SHARE of its period's events ", tip(CMP_TIP)], className="hint"),
+    ], id_="cmpbox", style={"display": "none"}),
+    section("Layers", pills("layers", [{"label": "Hexagons", "value": "hex"}, {"label": "Long segments", "value": "seg"},
+                                       {"label": "Anomaly points", "value": "ano"}], ["hex"], multi=True, cls="pills col")),
+    section("Metric", [pills("metric", [{"label": viz.METRICS[k][0], "value": k} for k in viz.METRICS], C.DASH_DEFAULT_METRIC, cls="pills col"),
+                       html.Div(id="metric-note", className="hint")]),
+    section("Segment class", pills("f-seg", [{"label": SEG_LABELS[c], "value": c} for c in SEG], list(SEG), multi=True)),
+    section("Duration", pills("f-dur", [{"label": c, "value": c} for c in DUR], list(DUR), multi=True)),
+    section("Data quality", [pills("f-opt", [{"label": "Hide anomalous", "value": "hide"}, {"label": "Show sparse cells", "value": "sparse"}],
+                                   ["sparse"], multi=True, cls="pills col"),
+                             html.P("Class filters apply to the map, KPIs, dead zones and inspector; the timelines count every class.", className="hint")]),
+    section("Advanced", [
+        html.Div("Resolution", className="lbl"),
+        pills("res", [{"label": "Auto", "value": "auto"}] + [{"label": f"r{r} · {EDGE_KM[r]}", "value": str(r)} for r in RES], "auto"),
+        html.P(f"Auto keeps hexagons about {C.DASH_MIN_HEX_PX}-37 px wide: zooming in switches to a finer H3 level instead of enlarging the same hexagons.",
+               className="hint"),
+        html.Div("Colour", className="lbl"),
+        pills("biv", [{"label": "Bivariate: events × mean duration", "value": "biv"}], [], multi=True, cls="pills col"),
+    ], open_=False),
+], id="sidebar", className="sidebar", **{"aria-label": "Filters"})
+
+RIGHT = html.Aside([
+    html.Div([
+        html.Div([html.H3("Top dead zones"), tip("The 10 r7 cells (~1.2 km) with the most outage time among HIGH-confidence cells "
+                                                  f"(≥ {C.CONF_HIGH[0]} events on ≥ {C.CONF_HIGH[1]} days) in the current selection and filters, named by the "
+                                                  "nearest town (offline list). Total outage follows traffic, so busy city cells rank high: "
+                                                  "use 'Events per active day' or the inspector to separate busy from bad.")], className="ph"),
+        html.Div(id="dz-scope", className="hint"),
+        dcc.Loading(html.Div(id="dz-list", className="dz-list"), type="dot", color="#9a9a9a", delay_show=300),
+    ], className="panel"),
+    html.Div([
+        html.Div([html.H3("Inspector"), html.Button("×", id="drawer-close", n_clicks=0, className="x", title="Close inspector", **{"aria-label": "Close inspector"})],
+                 className="ph"),
+        dcc.Loading(html.Div(id="insp-body", children=html.Div("Click a hexagon or a dead zone.", className="empty")), type="dot", color="#9a9a9a", delay_show=300),
+        html.Div([
+            html.Div(id="insp-table-title", className="cap"),
+            dash_table.DataTable(
+                id="insp-table", page_action="custom", page_current=0, page_size=C.INSPECTOR_PAGE_SIZE, page_count=1, data=[],
+                columns=[{"name": n, "id": i} for i, n in zip(inspector.COLS, ["event", "start", "duration", "segment class", "duration class",
+                                                                             "start→end (m)", "speed km/h", "position from", "anomaly flags"])],
+                style_as_list_view=True, style_table={"overflowX": "auto", "borderRadius": "8px"},
+                style_cell={"fontSize": "12px", "padding": "6px 8px", "textAlign": "left", "whiteSpace": "nowrap", "maxWidth": "200px",
+                            "overflow": "hidden", "textOverflow": "ellipsis", "backgroundColor": "#1b1b1b", "color": "#d4d4d4",
+                            "border": "none", "borderBottom": "1px solid #2a2a2a", "fontFamily": "inherit", "fontVariantNumeric": "tabular-nums"},
+                style_header={"fontWeight": "600", "backgroundColor": "#232323", "color": "#a3a3a3", "borderBottom": "1px solid #333", "fontSize": "11px"},
+                style_data_conditional=[{"if": {"filter_query": '{segment_class} = "anomalous"'}, "color": "#ff9a80"},
+                                        {"if": {"row_index": "odd"}, "backgroundColor": "#1e1e1e"}]),
+        ], id="insp-table-box", style={"display": "none"}),
+    ], id="drawer", className="drawer", **{"aria-label": "Inspector"}),
+], className="rightcol")
 
 app.layout = html.Div([
-    html.Div([html.Span("●", className="dot"), html.B("Only <30% signal events are logged."),
-              html.Span(" Empty map areas are "), html.B("UNKNOWN"), html.Span(" (good coverage or no traffic), never \"healthy\".")],
-             className="topstripe"),
     html.Div([
-        # ---- header
+        html.Header([
+            html.Button("☰", id="sb-toggle", n_clicks=0, className="icon-btn", title="Show / hide filters", **{"aria-label": "Show or hide filters"}),
+            html.Div(className="logo"),
+            html.Div([html.H1("GSM Dead-Zone Explorer"), html.Div("Fleet GSM signal drops · Algeria, Mar 2023 – Mar 2024 · HAICK 2026", className="sub")],
+                     className="brand"),
+            popover([html.Span("i", className="ic"), "Why are some areas empty?"], [*WHY_EMPTY, html.Div(id="notes")], "why", "Why are some areas empty?"),
+            pills("vmode", [{"label": "Explore", "value": "explore"}, {"label": "Compare periods", "value": "compare"}], "explore", cls="pills seg"),
+        ], className="top"),
+        html.Div(id="kpis"),
+        html.Div([
+            SIDEBAR,
+            html.Div([
+                dcc.Graph(id="map", style={"height": "100%", "width": "100%"}, responsive=True,
+                          config={"scrollZoom": True, "displaylogo": False, "displayModeBar": False}),
+                html.Div(className="loadbar"),
+                html.Div(id="status", className="status"),
+                html.Div(id="legend"),
+            ], className="mapwrap"),
+            RIGHT,
+        ], className="main"),
         html.Div([
             html.Div([
-                html.Div(className="logo"),
-                html.Div([html.H1("GSM Dead-Zone Explorer"),
-                          html.Div("HAICK 2026 · spatio-temporal analysis of fleet GSM signal drops · Algeria, March 2023 – March 2024", className="sub")]),
-            ], className="brand"),
-            html.Div([html.Span(f"{_have} / {_total} days with data", className="pill-static"),
-                      html.Span("Oct–Nov 2023 not recorded", className="pill-static warn")], className="hdr-r"),
-        ], className="header"),
-        html.Div(id="kpis"),
-        # ---- selection bar
-        card([
-            html.Div([
-                pills("vmode", [{"label": "Explore", "value": "explore"}, {"label": "Compare two periods", "value": "compare"}], "explore"),
-                html.Div(id="chips", className="chips"),
-                html.Button("Clear time range", id="clear-rng", n_clicks=0, className="btn"),
-                html.Button("Clear hours", id="clear-hw", n_clicks=0, className="btn"),
-            ], className="row"),
-            html.Div([
-                html.Span([html.Span("A", className="tag a"), "Period A", tip("Reference period. Both periods use the weekday-hour selection if one is set.")], className="lbl"),
-                dcc.DatePickerRange(id="pa", start_date=C.CMP_DEFAULT_A[0], end_date=C.CMP_DEFAULT_A[1], min_date_allowed=CUBE.origin.date(),
-                                    max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
-                html.Button("← brushed range", id="set-a", n_clicks=0, className="btn a"),
-                html.Span([html.Span("B", className="tag b"), "Period B", tip("Period compared with A.")], className="lbl"),
-                dcc.DatePickerRange(id="pb", start_date=C.CMP_DEFAULT_B[0], end_date=C.CMP_DEFAULT_B[1], min_date_allowed=CUBE.origin.date(),
-                                    max_date_allowed=CUBE.dates[-1].date(), display_format="DD MMM YYYY", minimum_nights=0, className="dpr"),
-                html.Button("← brushed range", id="set-b", n_clicks=0, className="btn b"),
-                html.Span(["Map = change of SHARE of each period's events", tip(CMP_TIP)], className="lbl muted"),
-            ], id="cmpbox", className="row cmpbox", style={"display": "none"}),
-        ], "selbar"),
-        # ---- map
-        card([
-            html.Div([
-                html.Div([html.Span("Layers", className="lbl"), pills("layers", [
-                    {"label": "Hexagons", "value": "hex"}, {"label": "Long mobile segments", "value": "seg"},
-                    {"label": "Anomaly points", "value": "ano"}], ["hex"], multi=True)], className="grp"),
-                html.Div([html.Span("Resolution", className="lbl"), pills("res", [{"label": "Auto", "value": "auto"}] + [
-                    {"label": f"r{r} · {EDGE_KM[r]}", "value": str(r)} for r in RES], "auto"),
-                    tip(f"Auto keeps hexagons about {C.DASH_MIN_HEX_PX}-37 px wide on screen: zooming in switches to a finer H3 resolution "
-                        "instead of blowing the same hexagons up.")], className="grp"),
-            ], className="row"),
-            html.Div([
-                html.Div([html.Span("Segment class", className="lbl"), pills("f-seg", [{"label": SEG_LABELS[c], "value": c} for c in SEG], list(SEG), multi=True)], className="grp"),
-                html.Div([html.Span("Duration", className="lbl"), pills("f-dur", [{"label": c, "value": c} for c in DUR], list(DUR), multi=True)], className="grp"),
-                html.Div([pills("f-opt", [{"label": "Hide anomalous", "value": "hide"}, {"label": "Show sparse cells", "value": "sparse"}], ["sparse"], multi=True),
-                          tip("Class filters apply to the hexagons, the lines, the inspector and the event table. KPIs, timelines and the calendar always "
-                              "count every class; the stationary-vs-mobile chart shows all classes by definition.")], className="grp"),
-            ], className="row"),
-            html.Div([dcc.Graph(id="map", style={"height": "64vh"}, config={"scrollZoom": True, "displaylogo": False}),
-                      html.Div(id="legend"), html.Div(id="status", className="status")], className="mapbox"),
-            html.Div(id="notes"),
-        ], "mapcard"),
-        # ---- inspector
-        card([
-            card_head("Inspector", sub="Click a hexagon (or a depot dot) on the map. Follows the time range, hours and class filters."),
-            dcc.Loading(html.Div(id="insp-body", children=html.Div("Nothing selected yet.", className="empty")), type="dot", color="#9aa4b2"),
-            html.Div([
-                html.Div(id="insp-table-title", className="cap"),
-                dash_table.DataTable(
-                    id="insp-table", page_action="custom", page_current=0, page_size=C.INSPECTOR_PAGE_SIZE, page_count=1, data=[],
-                    columns=[{"name": n, "id": i} for i, n in zip(inspector.COLS, ["event", "start", "duration", "segment class", "duration class",
-                                                                                 "start→end (m)", "speed km/h", "position from", "anomaly flags"])],
-                    style_as_list_view=True, style_table={"overflowX": "auto", "borderRadius": "10px"},
-                    style_cell={"fontSize": "12px", "padding": "7px 10px", "textAlign": "left", "whiteSpace": "nowrap", "maxWidth": "260px",
-                                "overflow": "hidden", "textOverflow": "ellipsis", "backgroundColor": "#1b1b1b", "color": "#d4d4d4",
-                                "border": "none", "borderBottom": "1px solid #2a2a2a", "fontFamily": "inherit"},
-                    style_header={"fontWeight": "600", "backgroundColor": "#232323", "color": "#a3a3a3", "borderBottom": "1px solid #333",
-                                  "textTransform": "uppercase", "fontSize": "11px", "letterSpacing": ".04em"},
-                    style_data_conditional=[{"if": {"filter_query": '{segment_class} = "anomalous"'}, "color": "#ff8a70"},
-                                            {"if": {"row_index": "odd"}, "backgroundColor": "#1e1e1e"}]),
-            ], id="insp-table-box", style={"display": "none"}),
-        ], "", id="inspector"),
-        dcc.Store(id="insp"),
-        # ---- timelines
-        card([
-            card_head("Timeline", html.Span(id="tl-hint", className="hint")),
-            _graph("ov", 118),
-            html.Div(id="dt-cap", className="cap"),
-            _graph("dt", 300),
-            html.Div([html.Span(className="key hatch"), "no data (no file: never zero)", html.Span(className="key wk"), "Fri/Sat (weekend: fewer vehicles)"],
-                     className="keys"),
-        ]),
+                html.H3("Timeline"),
+                html.Span("drag to select a range · daily events, hatched = no file", className="hint"),
+                *SURGE_KEY,
+                html.Span(id="tl-range", className="chip"),
+                html.Button("Clear range", id="clear-rng", n_clicks=0, className="btn sm"),
+                html.Span(id="tl-hours", className="chip"),
+                html.Button("Clear hours", id="clear-hw", n_clicks=0, className="btn sm", style={"display": "none"}),
+            ], className="dock-head"),
+            _graph("ov", 92),
+        ], className="dock"),
+    ], className="hero"),
+    html.Div([
+        card([card_head("Detail", html.Span(id="dt-cap", className="hint")), _graph("dt", 280),
+              html.Div([html.Span(className="key-sw hatch"), "no data (no file: never zero)", html.Span(className="key-sw wk"), "Fri/Sat (weekend: fewer vehicles)"],
+                       className="keys")]),
         card([
             card_head("Stationary vs mobile events",
                       pills("cc-mode", [{"label": "Share", "value": "share"}, {"label": "Counts", "value": "count"}], "share"),
                       tip("Stationary = start and end within 250 m (a vehicle that stayed in place); mobile = it moved. The share view removes fleet volume: "
                           "a change here is a change in the kind of outage, not in how many vehicles were out. Follows the time range and hours selection.")),
-            _graph("cc", 260, displayModeBar=False),
+            _graph("cc", 240),
         ]),
-        # ---- calendar + heatmap
         html.Div([
             card([
                 card_head("Calendar", pills("cal-metric", [{"label": "Events", "value": "ev"}, {"label": "Outage min", "value": "out"},
                                                            {"label": "Min / event", "value": "mean"}, {"label": "vs typical day", "value": "typ"}], "ev")),
                 _graph("cal", 218),
-                html.Div([html.Span(className="key grey"), "no data (no file for that day)"], className="keys"),
+                html.Div([html.Span(className="key-sw grey"), "no data (no file for that day) · click a day to select it"], className="keys"),
             ]),
             card([
                 card_head("Weekday × hour", pills("heat-mode", [{"label": "Events / hour", "value": "rate"}, {"label": "Share of weekday", "value": "share"}], "rate")),
                 _graph("hm", 218),
-                html.Div("Drag a box (or click) to select hours; hold shift to add.", className="keys"),
+                html.Div("Drag a box (or click) to select hours; shift adds.", className="keys"),
             ]),
         ], className="two"),
         html.Div("Analysis set: duplicates and repeated-coordinate hotspots excluded. Cell confidence uses distinct active days "
                  "because events of one day are mostly one vehicle. Method and numbers: REPORT.md.", className="foot"),
-        dcc.Store(id="shown"),
-        dcc.Store(id="sel", data={"rng": None, "hw": None, "n": 0}),
-    ], className="wrap"),
-])
+    ], className="below"),
+    dcc.Store(id="shown"),
+    dcc.Store(id="cam"),
+    dcc.Store(id="insp"),
+    dcc.Store(id="sel", data={"rng": None, "hw": None, "n": 0}),
+], id="app", className="app")
 
 
 # ----------------------------------------------------------------------------- callbacks
+@app.callback(Output("app", "className"), Input("sb-toggle", "n_clicks"), prevent_initial_call=True)
+def toggle_sidebar(n):
+    return "app nosb" if (n or 0) % 2 else "app"
+
+
+# the map must redraw at its new width once the sidebar transition (0.25 s) has finished
+app.clientside_callback(
+    "function(n){ setTimeout(function(){ window.dispatchEvent(new Event('resize')); }, 320); return window.dash_clientside.no_update; }",
+    Output("sb-toggle", "title"), Input("sb-toggle", "n_clicks"), prevent_initial_call=True)
+
+
 @app.callback(Output("sel", "data"), Input("ov", "selectedData"), Input("dt", "selectedData"), Input("cal", "selectedData"),
               Input("hm", "selectedData"), Input("clear-rng", "n_clicks"), Input("clear-hw", "n_clicks"), State("sel", "data"),
               prevent_initial_call=True)
@@ -666,9 +869,8 @@ def set_selection(ov, dt, cal, hm, _c1, _c2, sel):
 
 
 @app.callback(Output("pa", "start_date"), Output("pa", "end_date"), Output("pb", "start_date"), Output("pb", "end_date"),
-              Input("set-a", "n_clicks"), Input("set-b", "n_clicks"), State("sel", "data"), State("pa", "start_date"), State("pa", "end_date"),
-              State("pb", "start_date"), State("pb", "end_date"), prevent_initial_call=True)
-def set_period(_a, _b, sel, a0, a1, b0, b1):
+              Input("set-a", "n_clicks"), Input("set-b", "n_clicks"), State("sel", "data"), prevent_initial_call=True)
+def set_period(_a, _b, sel):
     if not sel.get("rng"):
         return no_update, no_update, no_update, no_update
     s, e = str(CUBE.ts(sel["rng"][0]).date()), str(CUBE.ts(sel["rng"][1] - 1).date())
@@ -683,39 +885,48 @@ def _cmp(vmode, a0, a1, b0, b1):
     return {"A": period(a0, a1), "B": period(b0, b1)}
 
 
-@app.callback(Output("kpis", "children"), Output("ov", "figure"), Output("dt", "figure"), Output("cal", "figure"), Output("hm", "figure"), Output("cc", "figure"),
-              Output("chips", "children"), Output("cmpbox", "style"), Output("dt-cap", "children"), Output("notes", "children"), Output("tl-hint", "children"),
+def filtered_totals(rng, hw, ck) -> dict | None:
+    """Located-event totals of the time / hour selection restricted to the class filters (None = no class filter)."""
+    if ck is None:
+        return None
+    W = CUBE.window(rng, hw, None, _cls(ck))
+    return {"total": W["total"], "dur_total": W["dur_total"], "anomalous": float(W["by_seg"][SEG.index("anomalous")])}
+
+
+@app.callback(Output("kpis", "children"), Output("ov", "figure"), Output("dt", "figure"), Output("cal", "figure"), Output("hm", "figure"),
+              Output("cc", "figure"), Output("cmpbox", "style"), Output("dt-cap", "children"), Output("notes", "children"),
+              Output("tl-range", "children"), Output("tl-hours", "children"), Output("tl-hours", "style"), Output("clear-hw", "style"),
+              Output("clear-rng", "disabled"),
               Input("sel", "data"), Input("vmode", "value"), Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"),
-              Input("pb", "end_date"), Input("cal-metric", "value"), Input("heat-mode", "value"), Input("cc-mode", "value"))
-def views(sel, vmode, a0, a1, b0, b1, metric, hmode, ccmode):
+              Input("pb", "end_date"), Input("cal-metric", "value"), Input("heat-mode", "value"), Input("cc-mode", "value"),
+              Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"))
+def views(sel, vmode, a0, a1, b0, b1, metric, hmode, ccmode, f_seg, f_dur, f_opt):
     rng = tuple(sel["rng"]) if sel["rng"] else None
     hw = {tuple(x) for x in sel["hw"]} if sel["hw"] else None
     cmp_ = _cmp(vmode, a0, a1, b0, b1)
     if cmp_ and (cmp_["A"] is None or cmp_["B"] is None):
         cmp_ = None
     tok = f"{sel['n']}|{rng}|{sorted(hw) if hw else None}|{vmode}|{cmp_}"
-    ov = charts.overview(CUBE, rng, hw, cmp_, "ov" + tok)
+    ov = charts.overview(CUBE, rng, hw, cmp_, "ov" + tok, height=92, surges=SURGES)
     dt, grain = charts.detail(CUBE, rng, hw, cmp_, "dt" + tok)
     cal = charts.calendar(CUBE, rng, hw, cmp_, metric, "cal" + tok + metric)
     hm = charts.heatmap(CUBE, rng, hw, cmp_, hmode, "hm" + tok + hmode)
     cc = charts.class_chart(CUBE, rng, hw, cmp_, ccmode, "cc" + tok + ccmode)
-    chips = [html.Span([html.B("Time range: "), describe_range(rng)], className="chip"),
-             html.Span([html.B("Hours: "), charts.hw_label(hw)], className="chip")]
     if cmp_:
         ta, tb = CUBE.totals(cmp_["A"], hw), CUBE.totals(cmp_["B"], hw)
         k = kpis_compare(ta, tb)
-        who = f" (A: {ta['unlocated']:,.0f}, B: {tb['unlocated']:,.0f})"
         nt = notes({"events": ta["events"] + tb["events"], "unlocated": ta["unlocated"] + tb["unlocated"],
                     "data_hours": ta["data_hours"] + tb["data_hours"]}, " in periods A + B")
-        chips = [html.Span([html.B("A: "), describe_range(cmp_["A"])], className="chip a"), html.Span([html.B("B: "), describe_range(cmp_["B"])], className="chip b"), chips[1]]
-        hint = "Compare mode: brush a range, then press “A ← brushed range” or “B ← brushed range”."
+        rtxt = [html.Span("A", className="ab a"), describe_range(cmp_["A"]), html.Span("B", className="ab b"), describe_range(cmp_["B"])]
     else:
         t = CUBE.totals(rng, hw)
-        k = kpis_explore(t, "in the selection" if (rng or hw) else "over the whole history")
+        k = kpis_explore(t, filtered_totals(rng, hw, cls_key(parse_filters(f_seg, f_dur, f_opt))), bool(rng or hw))
         nt = notes(t, " in the selection" if (rng or hw) else "")
-        hint = "Drag on either chart to select a range · the lower chart zooms to it (hourly below ~3 days) · use the buttons to clear."
-    cap = f"Detail: {describe_range(rng)} · {grain} bars" + (f" · hours restricted to {charts.hw_label(hw)}" if hw else "")
-    return k, ov, dt, cal, hm, cc, chips, {"display": "flex" if cmp_ is not None or vmode == "compare" else "none"}, cap, nt, hint
+        rtxt = describe_range(rng)
+    cap = f"{describe_range(rng)} · {grain} bars" + (f" · hours {charts.hw_label(hw)}" if hw else "")
+    show = {"display": "inline-flex"} if hw else {"display": "none"}
+    return (k, ov, dt, cal, hm, cc, {"display": "block" if vmode == "compare" else "none"}, cap, nt, rtxt,
+            ["Hours: ", charts.hw_label(hw)] if hw else "", show, show, rng is None)
 
 
 def view_spec(vmode, sel, a0, a1, b0, b1, ck=None) -> tuple:
@@ -730,14 +941,21 @@ def view_spec(vmode, sel, a0, a1, b0, b1, ck=None) -> tuple:
     return ("all",)
 
 
+def _metric(metric, biv) -> str:
+    return "biv" if biv else (metric or C.DASH_DEFAULT_METRIC)
+
+
 @app.callback(Output("map", "figure"), Output("legend", "children"), Output("status", "children"), Output("shown", "data"),
+              Output("metric-note", "children"),
               Input("res", "value"), Input("map", "relayoutData"), Input("sel", "data"), Input("vmode", "value"),
               Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"), Input("pb", "end_date"),
-              Input("layers", "value"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"), State("shown", "data"))
-def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_opt, shown):
+              Input("layers", "value"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"),
+              Input("metric", "value"), Input("biv", "value"), Input("insp", "data"), State("shown", "data"), State("cam", "data"))
+def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_opt, metric, biv, insp, shown, cam):
     zoom, bounds = viz.view_from_relayout(relayout)
     layers = layers or []
     fl = parse_filters(f_seg, f_dur, f_opt)
+    m = _metric(metric, biv)
     view = view_spec(vmode, sel, a0, a1, b0, b1, cls_key(fl))
     lat = (bounds[1] + bounds[3]) / 2 if bounds is not None else C.DASH_INIT_VIEW[0]
     want = viz.auto_resolution(zoom, lat) if mode == "auto" else int(mode)
@@ -746,27 +964,56 @@ def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_o
     hex_on = "hex" in layers
     whole = want == min(RES)                            # r5: the whole country's hexagons are always drawn
     view_dep = "seg" in layers or "ano" in layers                    # the lines / points depend on the visible area
-    key = f"{want}:{mode}:{view}:{layers}:{fl}" + ("" if whole and not view_dep else f":{[round(b, 2) for b in bounds]}")
+    focus = (insp or {}).get("target")
+    camn = (cam or {}).get("n", 0)
+    key = f"{want}:{mode}:{view}:{layers}:{fl}:{m}:{focus and focus.get('h3', focus.get('lon'))}:{camn}:{zoom < C.DASH_CITY_LABEL_MAX_ZOOM}" + \
+          ("" if whole and not view_dep else f":{[round(b, 2) for b in bounds]}")
+    mnote = "Bivariate colour is on (Advanced): the metric choice is not used." if m == "biv" else ""
     if key == shown:
-        return no_update, no_update, no_update, no_update
+        return no_update, no_update, no_update, no_update, mnote
     traces, info = layer_traces(bounds, view, fl, layers)
-    plain = view[0] == "all" and whole and layers == ["hex"] and fl["sparse"]
-    if plain and _FIG5:
-        fig, res, n, note, breaks, extra = _FIG5[0]
+    plain = view[0] == "all" and whole and layers == ["hex"] and fl["sparse"] and not focus and not camn
+    ck_ = (m,)
+    if plain and ck_ in _FIG_CACHE:
+        fig, res, n, note, sc, extra = _FIG_CACHE[ck_]
     else:
-        fig, res, n, note, breaks, extra = make_figure(want, None if whole else bounds, view, fl["sparse"], hex_on, traces)
+        fig, res, n, note, sc, extra = make_figure(want, None if whole else bounds, view, fl["sparse"], hex_on, traces, m, focus, cam, zoom)
         if plain:
-            _FIG5.append((fig, res, n, note, breaks, extra))
+            _FIG_CACHE[ck_] = (fig, res, n, note, sc, extra)
     what = {"all": "", "win": " · selection", "cmp": " · B vs A"}[view[0]]
     if n == 0 and hex_on and view[0] != "all":
-        what += " · nothing to draw: no events in this selection"
-    status = f"Showing r{res} (~{EDGE_KM[res]}) · {n:,} hexagons{what}{' · auto' if mode == 'auto' else ''}{note}" if hex_on else "Hexagons hidden"
-    if not fl["sparse"] and hex_on:
-        status += " · sparse cells hidden"
+        what += " · no events in this selection"
+    status = f"r{res} · {EDGE_KM[res]} · {n:,} hexagons{what}{' · auto' if mode == 'auto' else ''}{note}" if hex_on else "Hexagons hidden"
     if view[0] == "cmp":
-        status += (f" · A {extra['totA']:,.0f} events, B {extra['totB']:,.0f} events · {extra['low']:,} hexagons with < {C.CMP_MIN_EVENTS} events "
-                   "in A+B left uncoloured")
-    return fig, legend(res, breaks, view[0], extra, info, hex_on), status, key
+        status += f" · {extra['low']:,} with < {C.CMP_MIN_EVENTS} events not drawn"
+    return fig, legend(res, sc, view[0], extra, info, hex_on), status, key, mnote
+
+
+@app.callback(Output("dz-list", "children"), Output("dz-scope", "children"),
+              Input("sel", "data"), Input("vmode", "value"), Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"),
+              Input("pb", "end_date"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"))
+def dead_zones(sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt):
+    fl = parse_filters(f_seg, f_dur, f_opt)
+    view = view_spec(vmode, sel, a0, a1, b0, b1, cls_key(fl))
+    t, scope = top_dead_zones(view)
+    if t.empty:
+        return html.Div("No high-confidence cell in this selection.", className="empty"), f"Ranked by total outage · {scope}"
+    sp = sparklines([int(x) for x in t.h3_int])
+    rows = [dz_row(i + 1, r, sp[int(r.h3_int)]) for i, (_, r) in enumerate(t.iterrows())]
+    return rows, f"Ranked by total outage time · r{C.TOP_DZ_RES} cells · {scope}" + (" · class filters on" if cls_key(fl) else "")
+
+
+@app.callback(Output("cam", "data"), Output("map", "relayoutData"), Input({"type": "dz", "h3": ALL}, "n_clicks"), State("cam", "data"),
+              prevent_initial_call=True)
+def fly(_clicks, cam):
+    t = ctx.triggered_id
+    if not isinstance(t, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):
+        return no_update, no_update
+    import h3.api.basic_int as h3i
+    lat, lon = h3i.cell_to_latlng(int(t["h3"], 16))
+    z = C.TOP_DZ_FLY_ZOOM
+    cam = {"n": (cam or {}).get("n", 0) + 1, "lat": lat, "lon": lon, "zoom": z}
+    return cam, {"map.center": {"lat": lat, "lon": lon}, "map.zoom": z}
 
 
 # ----------------------------------------------------------------------------- inspector
@@ -778,26 +1025,31 @@ def _scope_text(view: tuple, fl: dict) -> str:
 
 
 def _stat(label, value, note=""):
-    return html.Div([html.Div(label, className="l"), html.Div(value, className="v s"), html.Div(note, className="n")], className="kpi s")
+    return html.Div([html.Div(label, className="l"), html.Div(value, className="v"), html.Div(note, className="s")], className="stat")
 
 
 def _hot_box(h: pd.Series) -> html.Div:
     return html.Div([
-        html.B(f"Repeated depot / stuck-GPS coordinate ({h.lon:.5f}, {h.lat:.5f})"),
-        html.Div(f"This exact coordinate was logged {int(h.n_events):,} times on {int(h.n_days)} different days, and in {h.stuck_share:.1%} of them the start and end "
-                 f"position are identical (median outage {viz.fmt_duration(h.median_duration_s)}). A real dead zone does not give the same coordinate "
-                 "to the metre, with the vehicle not moving, on that many different days: this is a depot or a GPS that keeps reporting its last fix. "
-                 "These events are excluded from every count, colour and statistic of the hexagons and are shown as a white dot instead; do not read it as a dead zone.")],
+        html.B(f"Depot / stuck-GPS coordinate ({h.lon:.5f}, {h.lat:.5f})"),
+        html.P(f"This exact coordinate was logged {int(h.n_events):,} times on {int(h.n_days)} different days, and in {h.stuck_share:.1%} of them the start and end "
+               f"position are identical (median outage {viz.fmt_duration(h.median_duration_s)}). A real dead zone does not give the same coordinate "
+               "to the metre, with the vehicle not moving, on that many different days: this is a depot or a GPS that keeps reporting its last fix. "
+               "These events are excluded from every count, colour and statistic of the hexagons and are shown as a white dot instead; do not read it as a dead zone.")],
         className="warn")
 
 
 @app.callback(Output("insp-body", "children"), Output("insp", "data"), Output("insp-table-box", "style"), Output("insp-table", "page_current"),
-              Output("insp-table-title", "children"),
-              Input("map", "clickData"), Input("sel", "data"), Input("vmode", "value"), Input("pa", "start_date"), Input("pa", "end_date"),
-              Input("pb", "start_date"), Input("pb", "end_date"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"),
+              Output("insp-table-title", "children"), Output("drawer", "className"),
+              Input("map", "clickData"), Input({"type": "dz", "h3": ALL}, "n_clicks"), Input("sel", "data"), Input("vmode", "value"),
+              Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"), Input("pb", "end_date"),
+              Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"), Input("drawer-close", "n_clicks"),
               State("insp", "data"), prevent_initial_call=True)
-def inspect(click, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, cur):
-    if ctx.triggered_id == "map":
+def inspect(click, _dz, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close, cur):
+    trig = ctx.triggered_id
+    skip = (no_update,) * 6
+    if trig == "drawer-close":
+        return no_update, None, no_update, no_update, no_update, "drawer"
+    if trig == "map":
         pts = (click or {}).get("points") or []
         pt = pts[0] if pts else {}
         cd = pt.get("customdata")
@@ -808,11 +1060,17 @@ def inspect(click, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, cur):
         elif isinstance(cd, list) and len(cd) == 5 and not isinstance(cd[0], str):
             target = {"kind": "hot", "lon": cd[0], "lat": cd[1]}
         else:
-            return no_update, no_update, no_update, no_update, no_update            # a line / point / empty map was clicked
+            return skip                                                         # a line / point / empty map was clicked
+    elif isinstance(trig, dict) and trig.get("type") == "dz":
+        if not (ctx.triggered and ctx.triggered[0].get("value")):
+            return skip                                                         # the list was just re-rendered
+        target = {"kind": "cell", "res": C.TOP_DZ_RES, "h3_int": int(trig["h3"], 16), "h3": trig["h3"]}
     elif cur and cur.get("target"):
-        target = cur["target"]
+        target = dict(cur["target"])
+        if target["kind"] == "cell":                                            # int64 ids lose precision as JSON numbers
+            target["h3_int"] = int(target["h3"], 16)
     else:
-        return no_update, no_update, no_update, no_update, no_update
+        return skip
     fl = parse_filters(f_seg, f_dur, f_opt)
     view = view_spec(vmode, sel, a0, a1, b0, b1, cls_key(fl))
     ranges, hw = _ranges(view)
@@ -824,7 +1082,8 @@ def inspect(click, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, cur):
         res, hi = target["res"], target["h3_int"]
         import h3.api.basic_int as h3i
         lat, lon = h3i.cell_to_latlng(hi)
-        title = f"Hexagon {target['h3']} · r{res} (~{EDGE_KM[res]}) · centre {lat:.4f}, {lon:.4f}"
+        title = geo.place_name(lat, lon)
+        sub = f"Hexagon r{res} (~{EDGE_KM[res]}) · {target['h3']} · {lat:.4f}, {lon:.4f}"
         row = DATA[res][DATA[res].h3_int == hi]
         if view[0] == "all" and not row.empty:
             conf = f"{row.confidence.iloc[0]} (full history: {int(row.event_count.iloc[0]):,} events on {int(row.distinct_active_days.iloc[0])} days)"
@@ -832,40 +1091,42 @@ def inspect(click, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, cur):
             dd = sum(CUBE.totals(r, hw)["days_data"] for r in ranges)
             conf = f"{confidence([n], [int(h['days'])], max(dd, 1))[0]} (in this scope: {n:,} events on {int(h['days'])} days)"
         hot_rows = inspector.hotspots_in_cell(HOT, res, hi)
-        hot_box = [html.Div([html.B("This hexagon contains a depot / stuck-GPS coordinate. "), "Its events are excluded from the numbers on this panel (and from the hexagon colour):"], className="warn")] + \
-                  [_hot_box(r) for _, r in hot_rows.iterrows()] if len(hot_rows) else []
+        hot_box = [html.Div([html.B("This hexagon contains a depot / stuck-GPS coordinate. "), "Its events are excluded from the numbers below (and from the colour)."],
+                            className="warn")] + [_hot_box(r) for _, r in hot_rows.iterrows()] if len(hot_rows) else []
         n_hot = int(row.n_hotspot_events.iloc[0]) if not row.empty else 0
         if n_hot and not len(hot_rows):
             hot_box = [html.Div(f"{n_hot:,} repeated-coordinate events (depot / stuck GPS) fall in this hexagon and are excluded from the numbers below.", className="warn")]
     else:
-        title = f"Repeated depot / stuck-GPS coordinate ({target['lon']:.5f}, {target['lat']:.5f})"
+        title = f"Depot / stuck GPS near {geo.place_name(target['lat'], target['lon'])}"
+        sub = f"Repeated coordinate {target['lon']:.5f}, {target['lat']:.5f}"
         hr = HOT[(abs(HOT.lon - target["lon"]) < 1e-6) & (abs(HOT.lat - target["lat"]) < 1e-6)]
         hot_box = [_hot_box(hr.iloc[0])] if len(hr) else []
-        conf = "not applicable: this is an excluded point, not a coverage estimate"
+        conf = None
     flags = [(f, int(h[f])) for f in inspector.ALL_FLAGS if h.get(f) and int(h[f]) > 0]
     flag_rows = [html.Div([html.Span(f"{c:,}", className="fc"), html.Span([html.B(f[5:]), " · ", inspector.FLAG_TEXT[f]])], className="flagrow") for f, c in flags] or \
                 [html.Div("No anomaly flag fired on these events.", className="hint")]
-    stats = html.Div([
-        _stat("Events", f"{n:,}", "non-duplicate, hotspot events excluded" if target["kind"] == "cell" else "events at this coordinate"),
-        _stat("Outage", f"{h['outage_min'] / 60:,.1f} h", "sum of durations"),
-        _stat("Duration", viz.fmt_duration(h["mean"]) if n else "n/a", f"median {viz.fmt_duration(h['med'])} · p90 {viz.fmt_duration(h['p90'])}" if n else ""),
-        _stat("Active days", f"{int(h['days'])}", f"first {h['first_seen']:%d %b %Y}, last {h['last_seen']:%d %b %Y}" if n else ""),
-        _stat("Positioned from end point", f"{h['n_end'] / n:.1%}" if n else "n/a", "start coordinate missing" if n else ""),
-    ], className="kpis five")
-    body = html.Div([
-        html.H4(title, className="ih"), html.Div(_scope_text(view, fl), className="hint"),
-        *hot_box,
-        html.Div([html.B("Confidence: "), conf], className="conf2") if target["kind"] == "cell" else html.Div(),
-        stats,
-        html.Div([
-            html.Div([html.H4("Duration histogram"), dcc.Graph(figure=inspector.hist_figure(S["hist"]), config={"displayModeBar": False})], className="ic"),
-            html.Div([html.H4("Segment-class breakdown"), dcc.Graph(figure=inspector.seg_figure(S["seg"]), config={"displayModeBar": False})], className="ic"),
-            html.Div([html.H4("Anomaly flags (not exclusive)"), *flag_rows], className="ic flags"),
-        ], className="three"),
-    ]) if n else html.Div([html.H4(title, className="ih"), html.Div(_scope_text(view, fl), className="hint"), *hot_box,
-                           html.Div("No events in this scope: nothing logged here for the current time range / hours / class filters (unknown, not healthy).", className="warn")])
+    head = [html.H4(title, className="ih"), html.Div(sub, className="hint"), html.Div(_scope_text(view, fl), className="hint")]
+    if not n:
+        body = html.Div([*head, *hot_box, html.Div("No events in this scope: nothing logged here for the current time range / hours / class filters "
+                                                   "(unknown, not healthy).", className="warn")])
+    else:
+        stats = html.Div([
+            _stat("Outage", f"{h['outage_min'] / 60:,.1f} h", "sum of durations"),
+            _stat("Events", f"{n:,}", "hotspot events excluded" if target["kind"] == "cell" else "at this coordinate"),
+            _stat("Mean duration", viz.fmt_duration(h["mean"]), f"median {viz.fmt_duration(h['med'])} · p90 {viz.fmt_duration(h['p90'])}"),
+            _stat("Active days", f"{int(h['days'])}", f"{h['first_seen']:%d %b %Y} → {h['last_seen']:%d %b %Y}"),
+        ], className="stats")
+        body = html.Div([
+            *head, *hot_box,
+            html.Div([html.B("Confidence: "), conf], className="conf2") if conf else None,
+            html.Div(f"{h['n_end'] / n:.1%} positioned from their end point (start coordinate missing).", className="hint"),
+            stats,
+            html.H5("Duration histogram"), dcc.Graph(figure=inspector.hist_figure(S["hist"], height=170), config={"displayModeBar": False}),
+            html.H5("Segment class"), dcc.Graph(figure=inspector.seg_figure(S["seg"], height=150), config={"displayModeBar": False}),
+            html.H5("Anomaly flags (not exclusive)"), html.Div(flag_rows, className="flags"),
+        ])
     store = {"target": target, "where": w, "params": p, "n": n}
-    return body, store, {"display": "block" if n else "none"}, 0, f"Events in this scope ({n:,}), ordered by event id"
+    return body, store, {"display": "block" if n else "none"}, 0, f"Events in this scope ({n:,}), by event id", "drawer open"
 
 
 @app.callback(Output("insp-table", "data"), Output("insp-table", "page_count"), Input("insp", "data"), Input("insp-table", "page_current"),
@@ -879,7 +1140,7 @@ def table_page(store, page_current):
 
 def main():
     print(f"Dashboard ready in {time.time() - _T0:.1f}s -> http://127.0.0.1:{C.DASH_PORT}", flush=True)
-    threading.Timer(1.0, _warm).start()          # after start-up: build r7/r9 outlines in the background
+    threading.Timer(1.0, _warm).start()          # after start-up: build r6-r9 outlines in the background
     app.run(debug=False, port=C.DASH_PORT)
 
 
