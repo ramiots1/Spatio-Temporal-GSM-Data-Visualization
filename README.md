@@ -15,13 +15,17 @@ _TODO: download from the Kaggle Data tab and extract into `data/raw/` so files s
 `data/raw/Rapports Signal GSM/<Month> <year>/Detailed Event Report DD-MM.csv`._
 
 ## Running the pipeline
-Run from the repository root, in this order (about 25 minutes in total, 8 GB RAM is enough):
+Run from the repository root, in this order (about 42 minutes in total on the development machine, of which 12 for the ML steps; 8 GB RAM is enough):
 ```
 python -m src.ingest       # inventory + parse all CSVs   -> raw_combined.parquet, coverage_calendar.parquet  (~5 min)
 python -m src.preprocess   # clean, flag, H3 index        -> events.parquet, hotspots.parquet               (~19 min)
 python -m src.aggregate    # dashboard tables             -> hourly, cells_r5..r9, daily, cell_daily_r7, segments, timeline_hourly, cell_hour_r7, anomalies (~35 s)
+python -m src.ml_surges    # ML: weekday-aware outage surge days -> surges.parquet (~3 s)
+python -m src.ml_anomaly   # ML: IsolationForest anomaly score of every event -> event_scores, anomaly_points, docs/anomaly_top20.md (~7 min)
+python -m src.ml_forecast  # ML: LightGBM next-day hotspot forecast per r6 cell + 7 days ahead -> forecast, forecast_metrics (~5 min)
 python -m pytest           # unit tests
 ```
+Or all steps in order: `python run_all.py` (`python run_all.py --from ml_surges` reruns only the ML steps).
 `python -m src.eda` is optional: it regenerates `docs/eda_output.txt` and `docs/figures/`.
 
 ## Running the dashboard
@@ -55,6 +59,11 @@ for a depot / stuck-GPS coordinate, an explanation. Below the fold: detail timel
 ![linked views](docs/figures/dashboard_linked.png)
 ![detail charts below the fold](docs/figures/dashboard_linked_below.png)
 ![period comparison](docs/figures/dashboard_compare.png)
+![outage surges on the timeline (model estimate)](docs/figures/dashboard_surges.png)
+![model anomaly scores](docs/figures/dashboard_anomaly_scores.png)
+![anomaly score in the inspector](docs/figures/dashboard_anomaly_inspector.png)
+![predicted hotspots (model estimate)](docs/figures/dashboard_forecast.png)
+![forecast in the inspector](docs/figures/dashboard_forecast_inspector.png)
 
 ## Repository layout
 `src/` · `notebooks/` · `dashboard/` · `docs/` · `data/` (gitignored) · `REPORT.md`

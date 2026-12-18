@@ -12,6 +12,7 @@ calendar) and a set of weekday x hour cells (picked on the heatmap). The map, KP
 """
 from __future__ import annotations
 
+import json
 import threading
 import time
 
@@ -59,6 +60,14 @@ COORD_DECIMALS = {5: 3, 6: 3, 7: 3, 8: 4, 9: 4}   # outline precision (r9 edge ~
 TOTAL = CUBE.totals(None)                          # whole-history totals: the "of total" denominators
 # ML outputs (written offline by src/ml_*.py); the dashboard works without them
 SURGES = pd.read_parquet(P / "surges.parquet") if (P / "surges.parquet").exists() else None
+ANOM = json.loads((P / "anomaly_metrics.json").read_text(encoding="utf-8")) if (P / "anomaly_metrics.json").exists() else None
+ANOM_STEPS = [ANOM["slider"][str(q)] for q in C.ANOMALY_SLIDER_STEPS] if ANOM else [1.0] * len(C.ANOMALY_SLIDER_STEPS)
+ANOM_TOP = [f"{100 * (1 - q):g}%" for q in C.ANOMALY_SLIDER_STEPS]       # "1%", "0.5%", ...
+FC = pd.read_parquet(P / "forecast.parquet") if (P / "forecast.parquet").exists() else None
+FCM = json.loads((P / "forecast_metrics.json").read_text(encoding="utf-8")) if (P / "forecast_metrics.json").exists() else None
+if FC is None or FCM is None:
+    FC = FCM = None
+FC_DAYS = sorted(FC[FC.is_future].date.unique()) if FC is not None else []
 
 
 def _feature(h_str: str, h_int: int, res: int) -> dict:
@@ -295,6 +304,109 @@ def make_figure(res: int, bounds, view: tuple, show_sparse: bool = True, hex_on:
     return fig, res, drawn, note, sc, extra
 
 
+# ----------------------------------------------------------------------------- forecast (model estimate)
+_FC_CACHE: dict = {}
+
+
+def fc_scale() -> dict:
+    """One log scale for all forecast days (so colours compare across days), over non-sparse panel cells."""
+    if "scale" not in _FC_CACHE:
+        fut = fc_table(None)
+        lo, hi, edges = viz.log_breaks(fut.predicted.to_numpy(), C.DASH_N_CLASSES, C.DASH_CLIP_QUANTILE)
+        _FC_CACHE["scale"] = {"lo": lo, "hi": hi, "edges": list(edges)}
+    return _FC_CACHE["scale"]
+
+
+def fc_table(day) -> pd.DataFrame:
+    """Future forecast rows (all days, or one day) for panel cells that are not sparse at r6 over the full history."""
+    if "fut" not in _FC_CACHE:
+        conf = DATA[C.FC_RES].set_index("h3_int").confidence
+        fut = FC[FC.is_future].copy()
+        fut["confidence"] = fut.h3_int.map(conf)
+        _FC_CACHE["fut"] = fut[fut.confidence.isin(["high", "medium"]) & (fut.predicted > 0)]
+    fut = _FC_CACHE["fut"]
+    return fut if day is None else fut[fut.date == pd.Timestamp(day)]
+
+
+def fc_traces(day) -> tuple[list, int]:
+    key = ("tr", str(day))
+    if key not in _FC_CACHE:
+        d = fc_table(day)
+        sc = fc_scale()
+        z = viz.seq_class(d.predicted.to_numpy(), sc["edges"]) + 0.5
+        hov = [[geo.place_name(la, lo), f"{p:.3f}", f"{a:.3f}", f"{b:.3f}", f"{e:,.0f}"]
+               for la, lo, p, a, b, e in zip(d.lat, d.lon, d.predicted, d.p10, d.p90, d.predicted_events)]
+        tr = {"type": "choroplethmap", "name": "forecast", "showscale": False,
+              "geojson": {"type": "FeatureCollection", "features": [_feature(h, hi, C.FC_RES) for h, hi in zip(d.h3, d.h3_int)]},
+              "locations": d.h3.tolist(), "z": np.round(z, 1).tolist(), "zmin": 0, "zmax": viz.N_SEQ, "colorscale": viz.seq_colorscale(),
+              "marker": {"opacity": C.DASH_OPACITY["high"], "line": {"width": 0.5, "color": "#101010"}}, "customdata": hov,
+              "hovertemplate": (f"<b>%{{customdata[0]}}</b> · predicted hotspot · {pd.Timestamp(day):%a %d %b %Y}<br>"
+                                "Predicted share of the day's events: <b>%{customdata[1]}%</b> (p10-p90: %{customdata[2]}-%{customdata[3]}%)<br>"
+                                "≈ %{customdata[4]} events (share × expected day total) · <i>model estimate</i><extra></extra>")}
+        _FC_CACHE[key] = ([tr], len(d))
+    return _FC_CACHE[key]
+
+
+def fc_legend(day) -> html.Div:
+    sc = fc_scale()
+    f = lambda v: f"{v:.2g}%"  # noqa: E731
+    ramp = html.Div([html.Span(f(sc["lo"]), className="end"), html.Div([html.I(style={"background": c}) for c in viz.SEQ7], className="ramp"),
+                     html.Span(f"≥ {f(sc['hi'])}", className="end")], className="scale")
+    m = FCM["metrics_common"]
+    body = [html.H5(f"Predicted hotspots · {pd.Timestamp(day):%a %d %b %Y} · r{C.FC_RES} · model estimate"),
+            html.P("Colour = the cell's predicted SHARE of that day's logged events (LightGBM, see the Forecast section). The share "
+                   "removes fleet activity: it says where the drops will concentrate, not how many vehicles will drive. One log "
+                   "scale for the 7 forecast days, so colours compare across days."),
+            html.P(f"Only cells with at least {C.FC_MIN_ACTIVE_DAYS} active days in the training period and not sparse are forecast; "
+                   "no hexagon = not forecast (too little history), not 'no drops'."),
+            html.P(f"Test period {FCM['test'][0]} -> {FCM['test'][1]}: MAE {m['model']['mae']:.4f} pp vs {m[FCM['best_baseline']]['mae']:.4f} "
+                   f"for '{FCM['best_baseline']}'. Forecast days after the last date are recursive: day 2 uses day 1's prediction, so "
+                   "uncertainty grows with the horizon.", className="muted")]
+    return html.Div([html.Span("Predicted share of the day's events · model estimate", className="mname"), ramp,
+                     html.Div([html.Span([html.I(className="k-none"), "no hexagon = not forecast"], className="key")], className="keys"),
+                     popover("?", body, "right", "How to read the forecast")], className="legend")
+
+
+def fc_top10() -> pd.DataFrame:
+    fut = fc_table(None)
+    g = fut.groupby(["h3", "h3_int"], as_index=False).agg(share=("predicted", "mean"), events=("predicted_events", "sum"),
+                                                          lat=("lat", "first"), lon=("lon", "first"))
+    return g.nlargest(C.TOP_FC_N, "share")
+
+
+def fc_figure(h3_int: int) -> dict | None:
+    """Inspector: actual vs predicted share of one r6 cell over the test period + the forecast week, p10-p90 band."""
+    if FC is None:
+        return None
+    d = FC[FC.h3_int == h3_int].sort_values("date")
+    if d.empty:
+        return None
+    x = [t.strftime("%Y-%m-%d") for t in d.date]
+    fut = d.is_future.to_numpy()
+    band_x = x + x[::-1]
+    band_y = d.p90.round(4).tolist() + d.p10.round(4).tolist()[::-1]
+    tr = [{"type": "scatter", "x": band_x, "y": band_y, "fill": "toself", "fillcolor": "rgba(59,143,232,0.22)", "line": {"width": 0},
+           "hoverinfo": "skip", "name": "p10-p90"},
+          {"type": "scatter", "x": x, "y": d.predicted.round(4).tolist(), "mode": "lines", "line": {"color": "#3b8fe8", "width": 2},
+           "name": "predicted", "hovertemplate": "%{x}: predicted %{y:.3f}%<extra></extra>"},
+          {"type": "scatter", "x": [a for a, f in zip(x, fut) if not f], "y": d.actual[~fut].round(4).tolist(), "mode": "lines+markers",
+           "marker": {"size": 3}, "line": {"color": "#e5e5e5", "width": 1.3}, "name": "actual",
+           "hovertemplate": "%{x}: actual %{y:.3f}%<extra></extra>"}]
+    first_fut = next((a for a, f in zip(x, fut) if f), None)
+    shapes = [{"type": "line", "xref": "x", "yref": "paper", "x0": first_fut, "x1": first_fut, "y0": 0, "y1": 1,
+               "line": {"color": "#6f6f6f", "dash": "dot", "width": 1}}] if first_fut else []
+    ann = [{"xref": "x", "yref": "paper", "x": first_fut, "y": 1, "text": " next 7 days", "showarrow": False, "xanchor": "left",
+            "yanchor": "top", "font": {"size": 10, "color": "#9a9a9a"}}] if first_fut else []
+    return {"data": tr, "layout": {"height": 170, "margin": {"l": 44, "r": 8, "t": 8, "b": 26}, "paper_bgcolor": "rgba(0,0,0,0)",
+                                   "plot_bgcolor": "rgba(0,0,0,0)", "showlegend": True,
+                                   "legend": {"orientation": "h", "y": 1.12, "x": 0, "font": {"size": 10, "color": "#c9c9c9"}},
+                                   "xaxis": {"showgrid": False, "tickfont": {"size": 10, "color": "#9a9a9a"}, "fixedrange": True},
+                                   "yaxis": {"gridcolor": "#2a2a2a", "ticksuffix": "%", "tickfont": {"size": 10, "color": "#9a9a9a"},
+                                             "fixedrange": True, "rangemode": "tozero"},
+                                   "shapes": shapes, "annotations": ann, "hovermode": "x unified",
+                                   "hoverlabel": HOVERLABEL, "font": {"color": "#e5e5e5"}}}
+
+
 # ----------------------------------------------------------------------------- legend (one line + "?" popover)
 def tip(text: str) -> html.Span:
     return html.Span("i", className="tip", tabIndex=0, role="note", **{"data-tip": text, "aria-label": text})
@@ -356,6 +468,17 @@ def _layer_keys(info: dict) -> tuple[list, list]:
             more.append(html.Div([html.H5("Anomaly points (white rings)"),
                                   html.P(f"{i['n']:,} located in view" + (f", {i['shown']:,} drawn" if i["shown"] < i["n"] else "") +
                                          f". First rule that fired: {rules or 'none'}. A ring marks where the GPS CLAIMED to be, not a dead zone.")]))
+    if "ml" in info:
+        i = info["ml"]
+        keys.append(html.Span([html.Span([html.I(className="k-mdot", style={"background": c}) for c in C.ANOMALY_COLORS], className="mramp"),
+                               "anomaly score (model)"], className="key"))
+        more.append(html.Div([html.H5("Anomaly scores (model estimate)"),
+                              html.Div([html.Span([html.I(className="k-mdot", style={"background": c}), f"top {t}"], className="key")
+                                        for c, t in zip(C.ANOMALY_COLORS, ANOM_TOP)], className="keyrow"),
+                              html.P(f"{i['n']:,} events in view with a score in the top {ANOM_TOP[i['step']]}" +
+                                     (f", {i['shown']:,} drawn (fixed random sample)" if i["shown"] < i["n"] else "") +
+                                     ". IsolationForest score: how easy the event is to isolate from the others on duration, displacement, speed, "
+                                     "time and cell density. Unusual is not wrong: check the main reason in the tooltip.")]))
     return keys, more
 
 
@@ -515,10 +638,11 @@ def _ranges(view: tuple):
     return [None], None
 
 
-def layer_traces(bounds, view: tuple, fl: dict, layers) -> tuple[list, dict]:
-    """Plain-dict traces for the segment lines and the anomaly points, plus the numbers the legend prints."""
+def layer_traces(bounds, view: tuple, fl: dict, layers, ml_step: int = 0) -> tuple[list, dict]:
+    """Plain-dict traces for the segment lines, the rule-based anomaly points and the model-scored anomaly points, plus
+    the numbers the legend prints."""
     info, traces = {}, []
-    if "seg" not in layers and "ano" not in layers:
+    if not {"seg", "ano", "ml"} & set(layers):
         return traces, info
     ranges, hw = _ranges(view)
     hmask = CUBE.hour_mask(ranges, hw)
@@ -555,7 +679,31 @@ def layer_traces(bounds, view: tuple, fl: dict, layers) -> tuple[list, dict]:
                                "marker": {"size": 8, "color": viz.ANOMALY_RING}, "text": text, "hovertemplate": "%{text}<extra></extra>"})
                 traces.append({"type": "scattermap", "mode": "markers", "name": "anomaly-core", "lon": lon, "lat": lat, "showlegend": False,
                                "marker": {"size": 4.5, "color": "#141414"}, "hoverinfo": "skip"})
+    if "ml" in layers and ANOM:
+        step = int(ml_step or 0)
+        df, n = LAYERS.ml_points(hmask, pb, ANOM_STEPS[step], C.ANOMALY_MAX_POINTS)
+        info["ml"] = {"n": n, "shown": len(df), "step": step}
+        if len(df):
+            k = np.clip(np.searchsorted(ANOM_STEPS, df.anomaly_score.to_numpy(), side="right") - 1, 0, len(ANOM_STEPS) - 1)
+            for c in range(len(ANOM_STEPS)):
+                d = df[k == c]
+                if not len(d):
+                    continue
+                text = [f"<b>Anomaly score {sc:.4f}</b> · top {_top_pct(pc)} · model estimate<br>"
+                        f"{t:%a %d %b %Y %H:%M} · main reason: <b>{r} {'↑' if z >= 0 else '↓'}</b> ({z:+.1f} robust z)<br>"
+                        f"duration {viz.fmt_duration(du)}" + (f" · {dm / 1000:,.1f} km start→end · {v:,.0f} km/h" if dm == dm else " · one coordinate") +
+                        f"<br>rule-based flag: {rf or 'none'}"
+                        for sc, pc, t, r, z, du, dm, v, rf in zip(d.anomaly_score, d.anomaly_pct, d.start_dt, d.reason, d.reason_z,
+                                                                  d.duration_s, d.displacement_m, d.implied_speed_kmh, d.rule_flag)]
+                traces.append({"type": "scattermap", "mode": "markers", "name": f"model anomaly {c}", "lon": d.lon.round(5).tolist(),
+                               "lat": d.lat.round(5).tolist(), "showlegend": False, "text": text, "hovertemplate": "%{text}<extra></extra>",
+                               "marker": {"size": 6 + c, "color": C.ANOMALY_COLORS[c], "opacity": 0.95}})
     return traces, info
+
+
+def _top_pct(pct: float) -> str:
+    v = 100 * (1 - float(pct))
+    return f"{v:.2g}%" if v >= 0.01 else "< 0.01%"
 
 
 # ----------------------------------------------------------------------------- selection helpers
@@ -689,6 +837,83 @@ def date_range(id_, a, b):
                                display_format="DD MMM YY", minimum_nights=0, className="dpr")
 
 
+def anomaly_section() -> list:
+    """Slider (score threshold, as 'top x %') + the validation card against the rule-based flags."""
+    if not ANOM:
+        return []
+    return [
+        html.Div("Show events with anomaly score above (top x % of events)", className="lbl"),
+        html.Div(dcc.Slider(id="ml-thr", min=0, max=len(ANOM_STEPS) - 1, step=None, value=0, included=False,
+                            marks={i: {"label": t} for i, t in enumerate(ANOM_TOP)}), className="mlslider"),
+        html.Div(id="ml-thr-note", className="hint"),
+        html.Div([
+            html.Div([html.Span("Top 1% that rule-based flags also caught", className="mc-l"),
+                      popover("?", [
+                          html.P([html.B("Model estimate. "), f"Two IsolationForests ({C.ANOMALY_TREES} trees, trained on "
+                                  f"{C.ANOMALY_TRAIN_N:,} random events each) score every event: one for events with both coordinates "
+                                  "(duration, displacement, implied speed, duration mismatch, hour, weekday, movement class, cell density), "
+                                  "one for events with one or no coordinate (duration, mismatch, hour, weekday)."]),
+                          html.P(f"Of the {ANOM['top_events']:,} events in the top 1%, {ANOM['top_and_rule']:,} also carry a rule-based "
+                                 f"flag ({ANOM['top_overlap_pct']:.1f}%). The rules flag {ANOM['rule_flagged']:,} events "
+                                 f"({ANOM['rule_share_all_pct']:.2f}%), so at most {min(100, 100 * ANOM['rule_flagged'] / ANOM['top_events']):.0f}% "
+                                 f"of the top 1% could be rule-flagged; {ANOM['rule_recall_pct']:.1f}% of the rule-flagged events are in the top 1%."),
+                          html.P("No labels exist: the overlap checks that the model finds the known GPS errors, and the rest of the top 1% "
+                                 "are unusual events the rules do not cover (see docs/anomaly_top20.md).", className="muted"),
+                      ], cls="pop-side", title="How anomaly scores are computed")], className="mc-h"),
+            html.Div([html.Span(f"{ANOM['top_overlap_pct']:.1f}%", className="mc-v"),
+                      html.Span(f"{ANOM['top_and_rule']:,} of {ANOM['top_events']:,}", className="hint")], className="mc-b"),
+            html.Div(f"{ANOM['rule_recall_pct']:.0f}% of rule-flagged events are in the top 1%", className="hint"),
+        ], className="mcard"),
+    ]
+
+
+ANOMALY_SECTION = anomaly_section()
+
+
+def forecast_section() -> list:
+    """Forecast day picker, model-performance card, top 10 predicted hotspots for next week."""
+    if FC is None:
+        return []
+    m, bb = FCM["metrics_common"], FCM["best_baseline"]
+    t0, t1 = (pd.Timestamp(x) for x in FCM["test"])
+    rows = [html.Button([html.Span(f"{i}", className="rk"),
+                         html.Span([html.Span(geo.place_name(r.lat, r.lon), className="nm"),
+                                    html.Span(f"≈ {r.events / C.FC_HORIZON:,.0f} events/day (est.)", className="sb")], className="tx"),
+                         html.Span(html.Span(f"{r.share:.2f}%", className="val"), className="rt")],
+                        id={"type": "fz", "h3": r.h3}, className="dz fz", n_clicks=0, title=f"Fly to {r.h3} and inspect it")
+            for i, r in enumerate(fc_top10().itertuples(), 1)]
+    return [
+        html.Div("Forecast day (map layer 'Predicted hotspots')", className="lbl"),
+        pills("fc-day", [{"label": pd.Timestamp(d).strftime("%a %d %b"), "value": str(pd.Timestamp(d).date())} for d in FC_DAYS],
+              str(pd.Timestamp(FC_DAYS[0]).date()), cls="pills fcdays"),
+        html.Div([
+            html.Div([html.Span("Model performance", className="mc-l"),
+                      popover("?", [
+                          html.P([html.B("Model estimate. "), f"LightGBM predicts each r{C.FC_RES} cell's SHARE of the next day's logged events "
+                                  "from its past shares (lags 1, 2, 7; 7- and 28-day means; volatility), its neighbours, the calendar "
+                                  "(weekday, weekend, Ramadan, holidays) and a profile learnt on the training period only."]),
+                          html.P(f"Trained up to {C.FC_TRAIN_END} (last 4 weeks for early stopping), tested on {t0:%d %b} -> {t1:%d %b %Y} "
+                                 f"({FCM['test_days']} days, {FCM['rows']['test']:,} cell-days)."),
+                          html.P(f"MAE {m['model']['mae']:.4f} pp vs {m['same weekday last week']['mae']:.4f} (same weekday last week) and "
+                                 f"{m['7-day mean']['mae']:.4f} (7-day mean). Precision@20 = share of the day's 20 busiest cells that are "
+                                 f"in the predicted top 20: {m['model']['p@20']:.2f} vs {m[bb]['p@20']:.2f}; @50: {m['model']['p@50']:.2f} vs "
+                                 f"{m[bb]['p@50']:.2f}. The p10-p90 band held the actual value {FCM['p10_p90_coverage']:.0%} of the time."),
+                          html.P("It learns where THIS FLEET reports drops, which follows where it drives: not true network quality.",
+                                 className="muted"),
+                      ], cls="pop-side", title="How the forecast is evaluated")], className="mc-h"),
+            html.Div([html.Span(f"−{FCM['mae_improvement_vs_best_baseline_pct']:.0f}%", className="mc-v"),
+                      html.Span("MAE vs best baseline", className="hint")], className="mc-b"),
+            html.Div(f"precision@20 {m['model']['p@20']:.2f} (baseline {m[bb]['p@20']:.2f}) · test {t0:%d %b} – {t1:%d %b %Y}", className="hint"),
+        ], className="mcard"),
+        html.Div("Top 10 predicted hotspots, next 7 days", className="lbl", style={"marginTop": "12px"}),
+        html.Div("mean predicted share of the day's events · model estimate", className="hint"),
+        html.Div(rows, className="dz-list fz-list"),
+    ]
+
+
+FORECAST_SECTION = forecast_section()
+
+
 SIDEBAR = html.Aside([
     section("Compare periods", [
         html.Div([html.Span("A", className="ab a"), date_range("pa", *C.CMP_DEFAULT_A)], className="prow"),
@@ -698,7 +923,12 @@ SIDEBAR = html.Aside([
         html.P(["Map = change of each cell's SHARE of its period's events ", tip(CMP_TIP)], className="hint"),
     ], id_="cmpbox", style={"display": "none"}),
     section("Layers", pills("layers", [{"label": "Hexagons", "value": "hex"}, {"label": "Long segments", "value": "seg"},
-                                       {"label": "Anomaly points", "value": "ano"}], ["hex"], multi=True, cls="pills col")),
+                                       {"label": "Anomaly points (rules)", "value": "ano"},
+                                       {"label": "Anomaly scores (model)", "value": "ml"},
+                                       *([{"label": "Predicted hotspots (model)", "value": "fc"}] if FC is not None else [])],
+                                      ["hex"], multi=True, cls="pills col")),
+    *([section("Anomaly score · model", ANOMALY_SECTION)] if ANOM else []),
+    *([section("Forecast · model", FORECAST_SECTION)] if FC is not None else []),
     section("Metric", [pills("metric", [{"label": viz.METRICS[k][0], "value": k} for k in viz.METRICS], C.DASH_DEFAULT_METRIC, cls="pills col"),
                        html.Div(id="metric-note", className="hint")]),
     section("Segment class", pills("f-seg", [{"label": SEG_LABELS[c], "value": c} for c in SEG], list(SEG), multi=True)),
@@ -734,7 +964,8 @@ RIGHT = html.Aside([
             dash_table.DataTable(
                 id="insp-table", page_action="custom", page_current=0, page_size=C.INSPECTOR_PAGE_SIZE, page_count=1, data=[],
                 columns=[{"name": n, "id": i} for i, n in zip(inspector.COLS, ["event", "start", "duration", "segment class", "duration class",
-                                                                             "start→end (m)", "speed km/h", "position from", "anomaly flags"])],
+                                                                             "start→end (m)", "speed km/h", "position from", "anomaly flags",
+                                                                             "anomaly score (model)", "main reason (model)"])],
                 style_as_list_view=True, style_table={"overflowX": "auto", "borderRadius": "8px"},
                 style_cell={"fontSize": "12px", "padding": "6px 8px", "textAlign": "left", "whiteSpace": "nowrap", "maxWidth": "200px",
                             "overflow": "hidden", "textOverflow": "ellipsis", "backgroundColor": "#1b1b1b", "color": "#d4d4d4",
@@ -756,7 +987,9 @@ app.layout = html.Div([
             popover([html.Span("i", className="ic"), "Why are some areas empty?"], [*WHY_EMPTY, html.Div(id="notes")], "why", "Why are some areas empty?"),
             pills("vmode", [{"label": "Explore", "value": "explore"}, {"label": "Compare periods", "value": "compare"}], "explore", cls="pills seg"),
         ], className="top"),
-        html.Div(id="kpis"),
+        # pre-filled with the default (whole-history) cards: the KPI row has its final height from the first paint, so the
+        # map never shrinks while MapLibre is still loading its style (a resize then made Plotly throw "reading 'layers'")
+        html.Div(kpis_explore(TOTAL), id="kpis"),
         html.Div([
             SIDEBAR,
             html.Div([
@@ -778,7 +1011,7 @@ app.layout = html.Div([
                 html.Span(id="tl-hours", className="chip"),
                 html.Button("Clear hours", id="clear-hw", n_clicks=0, className="btn sm", style={"display": "none"}),
             ], className="dock-head"),
-            _graph("ov", 92),
+            html.Div(_graph("ov", 92), style={"height": "92px"}),     # reserves the strip's height before dcc.Graph loads
         ], className="dock"),
     ], className="hero"),
     html.Div([
@@ -945,13 +1178,27 @@ def _metric(metric, biv) -> str:
     return "biv" if biv else (metric or C.DASH_DEFAULT_METRIC)
 
 
+ML_INPUT = ([Input("ml-thr", "value")] if ANOM else []) + ([Input("fc-day", "value")] if FC is not None else [])
+
+
+if ANOM:
+    @app.callback(Output("ml-thr-note", "children"), Input("ml-thr", "value"))
+    def ml_note(step):
+        step = int(step or 0)
+        return f"score ≥ {ANOM_STEPS[step]:g}: the {ANOM_TOP[step]} most unusual events of each model · model estimate"
+
+
 @app.callback(Output("map", "figure"), Output("legend", "children"), Output("status", "children"), Output("shown", "data"),
               Output("metric-note", "children"),
               Input("res", "value"), Input("map", "relayoutData"), Input("sel", "data"), Input("vmode", "value"),
               Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"), Input("pb", "end_date"),
               Input("layers", "value"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"),
-              Input("metric", "value"), Input("biv", "value"), Input("insp", "data"), State("shown", "data"), State("cam", "data"))
-def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_opt, metric, biv, insp, shown, cam):
+              Input("metric", "value"), Input("biv", "value"), Input("insp", "data"), *ML_INPUT, State("shown", "data"), State("cam", "data"))
+def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_opt, metric, biv, insp, *rest):
+    rest = list(rest)
+    ml_step = rest.pop(0) if ANOM else 0
+    fc_day = rest.pop(0) if FC is not None else None
+    shown, cam = rest
     zoom, bounds = viz.view_from_relayout(relayout)
     layers = layers or []
     fl = parse_filters(f_seg, f_dur, f_opt)
@@ -963,15 +1210,21 @@ def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_o
         want = min(want, FILTER_MAX_RES)
     hex_on = "hex" in layers
     whole = want == min(RES)                            # r5: the whole country's hexagons are always drawn
-    view_dep = "seg" in layers or "ano" in layers                    # the lines / points depend on the visible area
+    view_dep = bool({"seg", "ano", "ml"} & set(layers))               # the lines / points depend on the visible area
     focus = (insp or {}).get("target")
     camn = (cam or {}).get("n", 0)
-    key = f"{want}:{mode}:{view}:{layers}:{fl}:{m}:{focus and focus.get('h3', focus.get('lon'))}:{camn}:{zoom < C.DASH_CITY_LABEL_MAX_ZOOM}" + \
+    fc_on = "fc" in layers and FC is not None
+    key = f"{want}:{mode}:{view}:{layers}:{ml_step}:{fc_day if fc_on else ''}:{fl}:{m}:{focus and focus.get('h3', focus.get('lon'))}:{camn}:{zoom < C.DASH_CITY_LABEL_MAX_ZOOM}" + \
           ("" if whole and not view_dep else f":{[round(b, 2) for b in bounds]}")
     mnote = "Bivariate colour is on (Advanced): the metric choice is not used." if m == "biv" else ""
     if key == shown:
         return no_update, no_update, no_update, no_update, mnote
-    traces, info = layer_traces(bounds, view, fl, layers)
+    traces, info = layer_traces(bounds, view, fl, layers, ml_step)
+    if fc_on:                                                       # the forecast replaces the hexagon layer
+        fct, nfc = fc_traces(fc_day)
+        fig, *_ = make_figure(min(RES), None, ("all",), False, False, fct + traces, m, focus, cam, zoom)
+        status = f"Predicted hotspots · {pd.Timestamp(fc_day):%a %d %b %Y} · r{C.FC_RES} · {nfc:,} cells · model estimate"
+        return fig, fc_legend(fc_day), status, key, mnote
     plain = view[0] == "all" and whole and layers == ["hex"] and fl["sparse"] and not focus and not camn
     ck_ = (m,)
     if plain and ck_ in _FIG_CACHE:
@@ -1003,15 +1256,16 @@ def dead_zones(sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt):
     return rows, f"Ranked by total outage time · r{C.TOP_DZ_RES} cells · {scope}" + (" · class filters on" if cls_key(fl) else "")
 
 
-@app.callback(Output("cam", "data"), Output("map", "relayoutData"), Input({"type": "dz", "h3": ALL}, "n_clicks"), State("cam", "data"),
-              prevent_initial_call=True)
-def fly(_clicks, cam):
+@app.callback(Output("cam", "data"), Output("map", "relayoutData"), Input({"type": "dz", "h3": ALL}, "n_clicks"),
+              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), State("cam", "data"), prevent_initial_call=True)
+def fly(_clicks, *rest):
+    cam = rest[-1]
     t = ctx.triggered_id
     if not isinstance(t, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):
         return no_update, no_update
     import h3.api.basic_int as h3i
     lat, lon = h3i.cell_to_latlng(int(t["h3"], 16))
-    z = C.TOP_DZ_FLY_ZOOM
+    z = C.TOP_DZ_FLY_ZOOM if t.get("type") == "dz" else C.TOP_DZ_FLY_ZOOM - 1.5
     cam = {"n": (cam or {}).get("n", 0) + 1, "lat": lat, "lon": lon, "zoom": z}
     return cam, {"map.center": {"lat": lat, "lon": lon}, "map.zoom": z}
 
@@ -1040,11 +1294,15 @@ def _hot_box(h: pd.Series) -> html.Div:
 
 @app.callback(Output("insp-body", "children"), Output("insp", "data"), Output("insp-table-box", "style"), Output("insp-table", "page_current"),
               Output("insp-table-title", "children"), Output("drawer", "className"),
-              Input("map", "clickData"), Input({"type": "dz", "h3": ALL}, "n_clicks"), Input("sel", "data"), Input("vmode", "value"),
+              Input("map", "clickData"), Input({"type": "dz", "h3": ALL}, "n_clicks"),
+              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), Input("sel", "data"), Input("vmode", "value"),
               Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"), Input("pb", "end_date"),
               Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"), Input("drawer-close", "n_clicks"),
               State("insp", "data"), prevent_initial_call=True)
-def inspect(click, _dz, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close, cur):
+def inspect(click, _dz, *rest):
+    if FC is not None:
+        rest = rest[1:]
+    sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close, cur = rest
     trig = ctx.triggered_id
     skip = (no_update,) * 6
     if trig == "drawer-close":
@@ -1061,10 +1319,11 @@ def inspect(click, _dz, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close,
             target = {"kind": "hot", "lon": cd[0], "lat": cd[1]}
         else:
             return skip                                                         # a line / point / empty map was clicked
-    elif isinstance(trig, dict) and trig.get("type") == "dz":
+    elif isinstance(trig, dict) and trig.get("type") in ("dz", "fz"):
         if not (ctx.triggered and ctx.triggered[0].get("value")):
             return skip                                                         # the list was just re-rendered
-        target = {"kind": "cell", "res": C.TOP_DZ_RES, "h3_int": int(trig["h3"], 16), "h3": trig["h3"]}
+        res_ = C.TOP_DZ_RES if trig["type"] == "dz" else C.FC_RES
+        target = {"kind": "cell", "res": res_, "h3_int": int(trig["h3"], 16), "h3": trig["h3"]}
     elif cur and cur.get("target"):
         target = dict(cur["target"])
         if target["kind"] == "cell":                                            # int64 ids lose precision as JSON numbers
@@ -1124,9 +1383,46 @@ def inspect(click, _dz, sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close,
             html.H5("Duration histogram"), dcc.Graph(figure=inspector.hist_figure(S["hist"], height=170), config={"displayModeBar": False}),
             html.H5("Segment class"), dcc.Graph(figure=inspector.seg_figure(S["seg"], height=150), config={"displayModeBar": False}),
             html.H5("Anomaly flags (not exclusive)"), html.Div(flag_rows, className="flags"),
+            _ml_block(S.get("ml"), n),
+            _fc_block(target),
         ])
     store = {"target": target, "where": w, "params": p, "n": n}
     return body, store, {"display": "block" if n else "none"}, 0, f"Events in this scope ({n:,}), by event id", "drawer open"
+
+
+def _fc_block(target: dict):
+    """Inspector: forecast curve of the r6 cell that contains the inspected cell (model estimate)."""
+    if FC is None or target.get("kind") != "cell" or int(target["res"]) < C.FC_RES:
+        return None
+    import h3.api.basic_int as h3i
+    c6 = int(target["h3_int"]) if int(target["res"]) == C.FC_RES else h3i.cell_to_parent(int(target["h3_int"]), C.FC_RES)
+    fig = fc_figure(c6)
+    where = "this hexagon" if int(target["res"]) == C.FC_RES else f"the r{C.FC_RES} hexagon (~{EDGE_KM[C.FC_RES]}) containing it"
+    if fig is None:
+        return html.Div([html.H5("Forecast · model estimate"),
+                         html.Div(f"Not forecast: {where} has fewer than {C.FC_MIN_ACTIVE_DAYS} active days in the training period.",
+                                  className="hint")])
+    return html.Div([html.H5(["Forecast · model estimate ", tip("Share of each day's logged events in " + where + ": actual (white) vs "
+                                                                "predicted (blue) on the test period, then the recursive 7-day forecast; "
+                                                                "band = p10-p90 quantile models.")]),
+                     html.Div(f"Share of the day's events in {where}, test period + next 7 days", className="hint"),
+                     dcc.Graph(figure=fig, config={"displayModeBar": False})])
+
+
+def _ml_block(ml: dict | None, n: int):
+    """Inspector: model anomaly scores of the events in scope (model estimate)."""
+    if not ml or ml.get("mean") is None or ml["mean"] != ml["mean"]:
+        return None
+    nt = int(ml["n_top"] or 0)
+    top = (f"{nt:,} of {n:,} events in the top {ANOM_TOP[0]} of all scores ({nt / n:.1%}, vs 1% overall)"
+           + (f", most often for: {ml['top_reason']}" if nt and ml.get("top_reason") else "")) if ANOM else ""
+    return html.Div([
+        html.H5(["Anomaly score · model estimate ", tip("IsolationForest score in (0, 1): higher = easier to isolate from the other "
+                                                       "events = more unusual. Main reason per event in the table below.")]),
+        html.Div([_stat("Mean score", f"{ml['mean']:.3f}", "0.5 = typical event"), _stat("Max score", f"{ml['max']:.4f}", "most unusual event")],
+                 className="stats"),
+        html.Div(top, className="hint"),
+    ])
 
 
 @app.callback(Output("insp-table", "data"), Output("insp-table", "page_count"), Input("insp", "data"), Input("insp-table", "page_current"),

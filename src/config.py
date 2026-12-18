@@ -114,3 +114,33 @@ SURGE_Z = 3.0                              # robust z above this on outage minut
 SURGE_TYPE_Z = 2.0                         # driver test: events and/or minutes-per-event robust z above this
 SURGE_LOW_ACTIVITY = 0.2                   # a day with < 20 % of a typical same-weekday day's events (holiday or partial
                                            # file, e.g. 9-16 Dec 2023) is scored but never used as a reference day
+
+# --- ML step A: anomaly scoring (src/ml_anomaly.py) --------------------------------------------------------------
+SEED = 42                                  # every random choice in the ML steps (samples, models)
+ANOMALY_TRAIN_N = 500_000                  # IsolationForest training sample per model (random, fixed seed)
+ANOMALY_TREES = 200
+ANOMALY_SPEED_CLIP_Q = 0.999               # implied speed clipped at this quantile of the training sample
+ANOMALY_TOP_FRAC = 0.01                    # "top 1 %" = the events with the highest scores (validation card + map layer pool)
+ANOMALY_SLIDER_STEPS = (0.99, 0.995, 0.999, 0.9999)   # slider stops, as score percentiles (top 1 %, 0.5 %, 0.1 %, 0.01 %)
+ANOMALY_MAX_POINTS = 6000                  # scored points drawn at once (fixed random sample of those in view)
+ANOMALY_COLORS = ("#5b4fd9", "#3b8fe8", "#22c3d6", "#86f0e0")  # point colours by score class: indigo -> aqua (not inferno, not white)
+
+# --- ML step B: hotspot forecasting (src/ml_forecast.py) ----------------------------------------------------------
+FC_RES = 6                                 # forecast cells: H3 r6 (~3.2 km edge), built from cell_daily_r7
+FC_MIN_ACTIVE_DAYS = 30                    # a cell enters the panel with >= 30 active days IN THE TRAINING PERIOD
+FC_TRAIN_END = "2024-01-31"                # last target day of the training period
+FC_VALID_START = "2024-01-04"              # early-stopping window = the last 4 weeks of the training period
+FC_TEST_START = "2024-02-01"               # test = 2024-02-01 -> last date with a file
+FC_HORIZON = 7                             # days forecast after the last date (recursive, see ml_forecast.py)
+FC_ROLL_MIN = {7: 3, 28: 7}                # rolling windows need at least this many days WITH A FILE
+FC_PREC_K = (20, 50)                       # precision@k of the daily top-k cells
+FC_QUANTILES = (0.1, 0.9)
+FC_LGB = {"n_estimators": 3000, "learning_rate": 0.03, "num_leaves": 63, "min_child_samples": 50, "subsample": 0.8,
+          "subsample_freq": 1, "colsample_bytree": 0.8, "reg_lambda": 1.0}
+FC_EARLY_STOP = 100
+RAMADAN = (("2023-03-23", "2023-04-21"), ("2024-03-11", "2024-04-09"))
+# Algerian public holidays in the data range; each one checked against the data (activity_index 0.06-0.23 on the
+# weekdays among them). 2023-11-01 falls in the missing month; Yennayer 2024-01-12 is a Friday.
+HOLIDAYS = ("2023-04-21", "2023-04-22", "2023-05-01", "2023-06-28", "2023-06-29", "2023-07-05", "2023-07-19",
+            "2023-09-28", "2023-11-01", "2024-01-01", "2024-01-12")
+TOP_FC_N = 10                              # "Top 10 predicted hotspots for next week"

@@ -124,7 +124,7 @@ All palettes were checked by simulating protanopia, deuteranopia and tritanopia 
 - **Confidence: sparse = outline, not faded fill.** A fill, even a faint one, reads as a low value. Cells below the medium threshold (section 2.4) are drawn as a light outline with **no fill** ("uncertain"), medium cells with 62% fill opacity, high cells 90%. The legend key is "outline = sparse"; "Show sparse cells" (Data quality) removes them.
 - **Days without a file**: the KPI "Days with data" shows "334 / 396" with "62 without a file: no data, not 0"; the docked timeline shows them as a hatched "no data" band (section 3.4); the daily table holds NaN, not 0.
 - Depot / stuck-GPS coordinates are excluded from cell counts and drawn as white dots so they cannot be mistaken for dead zones.
-- **Start-up.** The dashboard loads about 16 MB of Parquet (cells and daily tables, no raw data) and imports in about 4 s with warm disk caches on the development machine (15 s on a cold first start); hexagon outlines are built once per resolution in a background thread after start.
+- **Start-up.** The dashboard loads about 16 MB of Parquet (cells and daily tables, no raw data) and is ready in about 5 s with warm disk caches on the development machine (12 s on the first start right after a full pipeline run, almost all of it importing Dash / pandas from a cold disk cache; reading our Parquet takes about 0.5 s and the ML outputs add about 0.1 s); hexagon outlines are built once per resolution in a background thread after start.
 
 ### 3.4 Linked views and cross-filtering
 One selection lives in a `dcc.Store` and every view reads it: a **time range** (hour precision) and a set of **weekday x hour cells**. The map, the KPI row, both timeline charts, the calendar and the weekday x hour grid are all recomputed from it (`dashboard/query.py`, numpy over the precomputed tables above; all five views update in about 60 ms, a first uncached filtered map in 0.1-1.6 s on the development machine, then cached).
@@ -177,4 +177,240 @@ Stacked bars of the five segment classes over the selected range (daily, hourly 
 - **Transitions:** the sidebar and the inspector drawer slide (0.25-0.28 s); all motion is switched off when the OS asks for reduced motion.
 
 ## 4. Predictive analytics
-_TODO_
+All models run offline in the pipeline (`src/ml_*.py`, chained by `python run_all.py`) and write Parquet to
+`data/processed/`; the dashboard only reads those files. Every model output in the UI is labelled **"model estimate"**
+and has a "?" explanation. Thresholds and parameters are in `src/config.py`, seeds are fixed, splits are by time only,
+and days without a file stay NaN everywhere (features, targets, baselines).
+
+**The key limit, true for every model below:** the data are weak-signal events reported by one fleet. The models learn
+where and when *this fleet reports* signal drops, which mixes network quality with where the vehicles drive, how many
+are on the road and how their trackers behave. None of them measures true network coverage.
+
+### 4.1 Duration surges (`src/ml_surges.py` -> `surges.parquet`)
+**Question:** on which days was the total outage time abnormally high?
+
+**Method.** Two daily series from `daily.parquet`: total outage minutes and event count (days without a file = NaN).
+For each day the *expected* value is the median of the same weekday over the previous 6 weeks (d-7 ... d-42), ignoring
+days without a file and requiring at least 3 valid values; otherwise the day gets no expectation. The spread is the MAD
+of the same values, and robust z = (actual - expected) / (1.4826 x MAD), with the MAD floored at 5% of the median so a
+flat history cannot give an infinite z. A day is a surge when z > 3. The same z is computed for the event count and
+for minutes per event; the surge type is "more events", "longer events" or "both" depending on which of the two is above
+z = 2 (if neither is, the larger one). Only past days enter a day's baseline (test `test_no_leakage_future_values_do_not_change_past_baseline`).
+
+**Why weekday-aware.** Friday and Saturday have far fewer vehicles (section 2.5): a median Saturday has about a third of
+a weekday's events. A baseline that mixed weekdays would mark every Sunday as a surge and every Friday as a drop. Only
+the same weekday is a fair reference.
+
+**Reference days.** Holidays and the near-empty files of 9-16 Dec 2023 (section 1) would poison the baseline: in a
+first run, Saturday 23 Dec 2023 came out as a +1,386% "surge" (z = 13.6) only because its reference Saturdays were the
+broken 9 and 16 Dec. Days with `activity_index` < 0.2 (fewer than 20% of a typical same-weekday day's events: 14 days,
+1 May, 28-29 Jun, 5 and 19 Jul, 28 Sep, 9-14 and 16 Dec 2023, 1 Jan 2024) are still scored but never used as reference
+days. `activity_index` is the existing data-quality index of `daily.parquet` (whole-history weekday median), a
+screen on file completeness like `has_file`, not a model input.
+
+**Result.** 334 days have a file; 285 get an expectation (the other 49 lack 3 usable same-weekday days in the previous
+6 weeks: the first 3 weeks of data and the weeks after the Oct-Nov gap). **4 days are surges**, all of type "more events":
+
+| date | day | outage h | expected h | above | z | surge | events (actual / expected) | min per event (actual / expected) | type |
+|---|---|---|---|---|---|---|---|---|---|
+| 2023-09-09 | Sat | 1,725 | 1,276 | +35% | 4.7 | yes | 25,751 / 19,810 | 4.0 / 3.9 | more events |
+| 2024-02-16 | Fri | 770 | 542 | +42% | 3.3 | yes | 11,754 / 8,288 | 3.9 / 3.8 | more events |
+| 2023-06-16 | Fri | 621 | 502 | +24% | 3.2 | yes | 8,993 / 7,532 | 4.1 / 4.0 | more events |
+| 2024-02-24 | Sat | 1,986 | 1,619 | +23% | 3.1 | yes | 30,190 / 26,635 | 3.9 / 3.6 | more events |
+| 2023-05-06 | Sat | 1,426 | 1,155 | +23% | 2.9 | no | 22,856 / 19,657 | 3.7 / 3.6 | - |
+| 2023-05-05 | Fri | 498 | 371 | +34% | 2.8 | no | 7,695 / 5,952 | 3.9 / 3.8 | - |
+| 2023-06-02 | Fri | 580 | 480 | +21% | 2.8 | no | 8,397 / 7,141 | 4.1 / 3.9 | - |
+| 2023-09-16 | Sat | 1,657 | 1,335 | +24% | 2.6 | no | 25,875 / 20,638 | 3.8 / 3.9 | - |
+| 2023-09-15 | Fri | 728 | 508 | +43% | 2.5 | no | 10,044 / 6,687 | 4.3 / 4.4 | - |
+| 2024-01-27 | Sat | 1,676 | 1,429 | +17% | 2.3 | no | 28,344 / 23,231 | 3.5 / 3.6 | - |
+
+(The 10 highest z among the 285 scored days.)
+
+**Reading.** All ten are Fridays or Saturdays, and in all of them minutes per event stays within 0.3 min of normal: the
+extra outage time comes from **more vehicles on the road on a weekend**, not from longer drops. Fleet-wide, minutes per
+event is very stable (about 3.5-4.5 min). Its highest robust z is 4.8 (Fri 30 Jun 2023, the day after the Eid al-Adha
+holidays of 28-29 Jun), a day whose *total* was below normal (z = -2.4), so it is not a surge in outage time. On the low side, 15
+scored days have z < -3; 7 of them are the low-activity days listed above.
+
+**Dashboard.** Pink triangle markers above the timeline bars, with a legend key and a "?" popover in the timeline
+header. The tooltip shows actual vs expected hours, % above, z and the driver. Clicking a marker sets the time filter
+to that day, so the map, KPIs and dead-zone list show where it happened (`docs/figures/dashboard_surges.png`: 9 Sep 2023,
+25,751 events, 1,725 h; `dashboard_surge_hover.png`: the tooltip).
+
+**Limits.** (1) Fleet-wide only: a surge in one region is diluted by the national total. (2) Because the counts follow
+fleet activity, a surge here mostly means "more driving", which the "driver" column makes explicit. (3) 49 days with a
+file have no expectation. (4) The 6-week window adapts to slow seasonal change, but it also absorbs it: a gradual
+deterioration over months would not show up as a surge.
+
+### 4.2 Anomaly scoring (`src/ml_anomaly.py` -> `event_scores.parquet`, `anomaly_points.parquet`)
+**Question:** which events look unlike the others, beyond what the hand-written rules (section 2.3) catch?
+
+**Features (per event, no other event's time order involved).** log1p(duration), log1p(start->end displacement),
+implied speed clipped at the training sample's p99.9 (12,450 km/h), |TotalDuration - (end - start)| in seconds, hour of
+day as sin/cos, weekday, movement class one-hot, log1p(events in the event's r7 cell over the whole history). The
+movement class is **recomputed** from displacement and duration (stationary < 250 m, brief < 5 min, long) instead of
+read from `segment_class`, because `segment_class = "anomalous"` *is* the rule-based flag: feeding it to the model would
+make the comparison with the rules circular (test `test_features_do_not_use_rule_based_class`). The duration mismatch is
+non-zero for only 3 events: it is kept as asked, but it carries almost no information.
+
+**Two models.** 12,709,568 events have both coordinates (spatial model, 11 features); 3,403,276 have one or none
+(non-spatial model: duration, mismatch, hour, weekday). One model with imputed spatial values would learn that "no
+coordinate" is itself rare, and every unlocated event would score high for that reason alone. Two models compare each
+event with events that carry the same information. 107 events without a TotalDuration are not scored.
+
+**Model.** IsolationForest (200 trees, `contamination="auto"`, `random_state=42`), each trained on 500,000 random
+analysis-set events (no duplicates, no depot hotspots), then applied to all 16,112,844 scorable events in 1M-row
+chunks (about 7 minutes in total). **Score rescaling:** the raw IsolationForest score s = 2^(-E[h]/c(n)) is in (0, 1),
+but two forests on different feature spaces do not share a scale. In a first run on raw scores, the 5-feature model held
+21% of the events but 44% of the top 1% (70,507 of 161,129), and the 20 highest scores were all 2-6 s events around
+midnight. `anomaly_score` is therefore the **percentile rank of the raw score within the event's model** (0.99 = more
+unusual than 99% of comparable events); the raw score is kept as `if_score`. "Top 1%" is 1% of each model:
+127,096 spatial + 34,032 non-spatial events.
+
+**Main reason.** For each event, the continuous feature farthest from the training median in robust z units
+(|x - median| / (1.4826 MAD)), shown with its direction (for example "cell density ↑"). Among the top 1%: implied
+speed 105,269, duration 36,355, cell density 16,767, displacement 2,737.
+
+**Validation (no labels exist).**
+- *Overlap with the rules:* 25,931 of the 161,128 top-1% events carry a rule-based flag: **16.1%**. The rules flag only
+  39,012 events (0.24%), so at most 24.2% of the top 1% *could* be rule-flagged. Seen from the rules side, **66.5%** of
+  the rule-flagged events are in the top 1%. Almost all rule-flagged events have both coordinates (38,998 of 39,012). In
+  the spatial model alone, 25,931 of its 127,096 top events (20.4%) are rule-flagged, out of a possible 30.7%.
+- *Top 20* (`docs/anomaly_top20.md`, each with its features and a generated one-line explanation): 16 are GPS jumps
+  of 29-106 km in 4-14 s (22,000-95,000 km/h), all also caught by the speed rule. Many are on 20-24 Dec 2023, right
+  after the December collection hole (section 3.6). The other 4 are 3-5 s non-spatial events late on Sunday evenings.
+- *What the rules miss:* the 135,197 top-1% events without a rule flag are not errors but **rare situations**. In the
+  spatial model they are long mobile drops at highway speed (median 14 km, 9 min, 96 km/h for the "implied speed"
+  group). They happen at night far more often than usual: about a quarter of them start between 22:00 and 05:00 (24% to
+  48% depending on the main reason), against 1.6% of all events. In the non-spatial model, 61% of them are at night. The model reports what is rare in this fleet's logs,
+  and night driving is rare.
+- *Score distribution* (`docs/figures/anomaly_score_dist.png`): raw score per model, with the rule-flagged events
+  overlaid. In the spatial model the rule-flagged events sit almost entirely in the upper tail, which is the
+  behaviour expected from a detector that sees speed and displacement.
+
+**Dashboard.**
+- **Map layer** "Anomaly scores (model)": top-scored located events coloured by score class (top 1% / 0.5% / 0.1% /
+  0.01%). The palette is indigo -> aqua (`#5b4fd9 #3b8fe8 #22c3d6 #86f0e0`), deliberately outside the inferno map scale
+  and the white of the rule-based rings. Adjacent classes are at least ΔE 11.4 apart under every colour-vision
+  simulation, and every colour is at least 12.0 from every inferno class (`dashboard/viz.delta_e`).
+- **Slider** "show events with anomaly score above": a native, keyboard-usable control.
+- **Hover:** score, percentile, date and time, main reason with direction, duration, displacement and speed, and the
+  rule flag if any.
+- **Inspector:** mean and max score of the events in scope, how many are in the top 1% (Biskra: 259 of 68,078, 0.4%),
+  and a score and main-reason column in the events table.
+- **Sidebar card:** "Top 1% that rule-based flags also caught: 16.1%", with a "?" explanation.
+- Per-cell `anomaly_score_mean` / `anomaly_score_max` are added to `cells_r5..r9.parquet`.
+- Screenshots: `dashboard_anomaly_scores.png`, `dashboard_anomaly_inspector.png`.
+
+**Limits.** (1) Unusual is not wrong: most of the top 1% are plausible events in rare conditions (night, long fast
+drops, quiet cells). (2) The weekday is fed as a number 0-6, as asked; it is an ordinal stand-in for a categorical
+variable. (3) Cell density uses the whole history: fine for describing the data, not for real-time detection. (4) No
+ground truth: the overlap with the rules shows the model recovers the known GPS errors, nothing more.
+
+### 4.3 Hotspot forecasting (`src/ml_forecast.py` -> `forecast.parquet`, `forecast_metrics.json`)
+**Question:** tomorrow, in which cells will the fleet log the largest part of its signal drops?
+
+**Table.** H3 r6 cells (~3.2 km), the parents of the r7 cells of `cell_daily_r7.parquet`. A cell enters the panel with
+at least 30 active days **in the training period** (so the test period cannot decide who is in the panel): 3,417 of
+7,842 cells, holding 99.2% of located events. One row per (cell, target day) for every day with a file; days without
+a file are never a target and are NaN in every feature.
+
+**Target.** The cell's **share of the day's located events** (in %). The share removes fleet activity: a Friday with
+8,000 events and a Sunday with 68,000 are on the same scale, and a weekend can never look like a "cold" day everywhere.
+Raw next-day events and outage minutes are kept for display; `predicted_events` = predicted share × the expected day
+total (median of the same weekday over the last 6 weeks), labelled as an estimate.
+
+**Features (all from days before the target day).** Share lags 1, 2, 7; rolling mean over 7 and 28 days and rolling
+std over 7 days (NaN-aware, needing at least 3 and 7 days with a file); days since the cell's last event; weekday,
+weekend (Fri/Sat), Ramadan (2023-03-23 -> 04-21, 2024-03-11 -> 04-09), Algerian public holidays. The holiday list is
+in `src/config.py`; each date was checked against the data, where the weekday holidays have an activity index of
+0.06-0.23. Two neighbour features: mean of the 6 neighbours (h3 `grid_disk` k=1) of lag 1 and of the 7-day mean, with a
+never-seen neighbour counted as 0 on days with a file. A cell profile computed on **training days only**:
+stationary share, mean duration, active days, log events. Leakage is tested: changing day t and every later day
+leaves all features of day t unchanged (`test_features_never_look_at_the_target_day_or_later`).
+
+**Model and split.**
+- **Training:** 2023-03-08 -> 2024-01-03, 820,080 rows. The first week has no lag 7 and is skipped.
+- **Validation:** 2024-01-04 -> 01-31 (95,676 rows), used for early stopping. The model is then refit on the whole
+  training period with the best number of trees.
+- **Test:** 2024-02-01 -> 2024-03-30 (59 days, 201,603 cell-days). Both baselines exist on every test row.
+- **Models:** LightGBM regressor (learning rate 0.03, 63 leaves, seed 42; 286 trees after early stopping), plus two
+  quantile models (alpha 0.1 and 0.9; 1,367 and 1,027 trees) for the p10-p90 band.
+
+**Test results** (share in percentage points; precision@k = mean over days of |predicted top k ∩ actual top k| / k):
+
+| | MAE | RMSE | precision@20 | precision@50 |
+|---|---|---|---|---|
+| **LightGBM** | **0.0104** | **0.0409** | **0.795** | **0.869** |
+| same weekday last week | 0.0118 | 0.0445 | 0.755 | 0.838 |
+| 7-day rolling mean | 0.0120 | 0.0489 | 0.743 | 0.813 |
+
+The model beats both baselines on every metric: **MAE -12.0%** against the better baseline (same weekday last week),
+on average 0.8 more of the day's 20 busiest cells found each day (0.795 vs 0.755 of 20). The gain is real but modest: a cell's recent
+history already explains most of tomorrow. The p10-p90 band contains the actual value on 84.0% of test cell-days
+(nominal 80%), so it is slightly too wide.
+
+**Feature importance** (`docs/figures/forecast_feature_importance.png`, share of total gain): cell size in the training
+period (`prof_log_events`) 30.9%, 7-day mean 20.2%, lag 1 14.2%, lag 7 6.8%, the two neighbour features 5.5% and 5.3%.
+The calendar flags are almost unused (weekday 1.2%, weekend 0.3%, holiday 0.2%, Ramadan 0.0%): on the *share* scale,
+weekends and holidays have already been divided out, which is the point of the target. Ramadan appears only once in the
+training period (2023).
+
+**Next 7 days (2024-03-31 -> 04-06), recursive.** One model, applied day by day: the predicted share of day 1 is
+written into the history as if observed, and day 2 is predicted from it, and so on. Cells outside the panel keep their
+last-28-day mean (they only matter as neighbours). The alternative, a direct strategy, would need one model per horizon
+and shifted features. Recursion is simpler, but errors compound with the horizon, so the far end of the week is less
+reliable. Predictions are not forced to sum to 100%: the daily sum over the panel is 99.8-105.5% in the forecast week,
+against 99.1-99.7% for the actual shares in the last test days.
+
+**Dashboard.**
+- **Map layer** "Predicted hotspots (model)": replaces the hexagons with the r6 forecast of the day picked in the
+  sidebar. Same inferno classes as the main map, on one log scale for the 7 days; sparse cells and cells outside the
+  panel are not drawn ("no hexagon = not forecast").
+- **"Model performance" card:** -12% MAE vs the best baseline, precision@20 0.79 (baseline 0.76), test period, and a
+  "?" with the full table.
+- **"Top 10 predicted hotspots, next 7 days":** mean predicted share, named by nearest town. Clicking a row flies to
+  the cell and opens the inspector. The list is led by Algiers cells (2 km W of Algiers 3.66%, Bab Ezzouar 2.62%),
+  then 3 km NE of Illizi (1.57%), Oran and near Constantine.
+- **Inspector:** actual vs predicted share with the p10-p90 band over the test period and the forecast week, for the
+  r6 cell containing the inspected hexagon.
+- Screenshots: `dashboard_forecast.png`, `dashboard_forecast_inspector.png` (Illizi: the model follows the weekend
+  peaks, when this remote cell's share of a smaller day rises).
+
+**Limits.** (1) "Hotspot" means where *this fleet* will log the most drops. That follows where it drives (the top 10 is
+mostly central Algiers), not where the network is weakest. Section 3.9's dead-zone ranking has the same caveat.
+(2) One test window (Feb-Mar 2024), which includes part of Ramadan. (3) The October-November gap removes 2 months of
+history, and the training period has only one Ramadan. (4) The 7-day forecast is recursive and has no actuals to check
+it against.
+
+### 4.4 Side fix found while building 4.3
+Inspecting an r6 or r8 hexagon (the map's auto resolution at mid zooms) failed, because `events.parquet` stores only
+r5/r7/r9 cells. The inspector now selects such a cell through its r9 children, exactly how `src/aggregate.py` derived
+it (parent of the event's r9 cell). It returns the same count as the cell table (573,131 events for the busiest r6
+cell; test `test_inspector_selects_derived_resolutions_through_children`).
+
+### 4.5 Reproducibility check
+`python run_all.py` was run on an **empty** `data/processed/` (the previous outputs moved aside):
+
+| step | time |
+|---|---|
+| ingest | 496 s |
+| preprocess | 1,248 s |
+| aggregate | 57 s |
+| ml_surges | 3 s |
+| ml_anomaly | 413 s |
+| ml_forecast | 283 s |
+| **total** | **2,500 s (41.7 min)** |
+
+All 22 output files were rebuilt with the same row counts. 14 tables and both metrics JSON files are identical to the
+previous run, including `surges`, `anomaly_points`, `forecast`, `anomaly_metrics.json` and `forecast_metrics.json`.
+The anomaly scores of all 16,112,951 events are identical. `cells_r5..r9` differ only in row order (DuckDB groups in
+parallel) and match to 1e-9 once sorted. The fixed seeds and time-based splits are enough to reproduce every number in
+this section.
+
+The dashboard was then started on the rebuilt files and is ready in 5.3 s (warm) / 12.3 s (first start after the run;
+see 3.3). The **map error** "Cannot read properties of undefined (reading 'layers')", which appeared in some page loads,
+was a resize: the KPI row and the timeline filled in about 4.9 s after the first paint, the map shrank from 664 to 499
+px while MapLibre was still loading its style, and Plotly's redraw failed. The KPI row is now pre-filled with the
+default cards, and the timeline's height is reserved, so the map keeps its size from the first frame. No error in 8
+consecutive page loads (before the fix: 1 of 4 and 2 of 3 loads failed in two earlier tests).

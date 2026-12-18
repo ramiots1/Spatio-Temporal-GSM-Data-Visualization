@@ -63,13 +63,14 @@ h1 { font-size:18px; letter-spacing:-.01em; white-space:nowrap; }
 .pills label:has(input:checked):hover { color:#111 !important; }
 .pills label * { color:inherit !important; }               /* Dash 4 tints the option text with its accent colour */
 .pills input { position:absolute; opacity:0; width:1px; height:1px; margin:0; pointer-events:none; }
-.pills label:has(input:checked) { background:#ececec; border-color:#ececec; color:#111; }
+.pills label:has(input:checked) { background:#ececec; border-color:#ececec; color:#111 !important; }
+.pills label:focus-within:not(:has(input:checked)) { color:var(--ink-2) !important; }   /* Dash 4 tints a focused option orange */
 .pills label:has(input:focus-visible) { outline:2px solid var(--focus); outline-offset:2px; }
 .pills.col { flex-direction:column; align-items:stretch; }
 .pills.col label { border-radius:var(--r-sm); }
 .pills.seg { flex:none; gap:0; background:var(--card); border:1px solid var(--line-2); border-radius:999px; padding:3px; }
 .pills.seg label { border:none; background:transparent; padding:5px 14px; }
-.pills.seg label:has(input:checked) { background:#ececec; color:#111; }
+.pills.seg label:has(input:checked) { background:#ececec; color:#111 !important; }
 
 /* ---- KPIs */
 .kpis { display:grid; grid-template-columns:repeat(5,minmax(0,1fr)); gap:var(--gap); }
@@ -260,3 +261,26 @@ h1 { font-size:18px; letter-spacing:-.01em; white-space:nowrap; }
 @media (max-height:800px) { .hero { gap:6px; padding:6px 10px; } .top { height:40px; } h1 { font-size:17px; } .kpi { padding:6px 10px; } }
 @media (max-width:1100px) { .two { grid-template-columns:1fr; } .sub { display:none; } }
 @media (prefers-reduced-motion:reduce) { * { transition:none !important; animation:none !important; } }
+
+/* ---- ML: model anomaly scores (sidebar card, slider, legend dots) ---- */
+.k-mdot { width:8px; height:8px; border-radius:50%; display:inline-block; }
+.mramp { display:inline-flex; gap:2px; }
+.mlslider { margin:6px 0 0; padding:0 14px; }
+.mlslider .dash-slider-mark, .mlslider [class*="mark"] { font-size:11px; white-space:nowrap; }
+.mcard { margin-top:10px; padding:8px 10px; border:1px solid var(--line-2); border-radius:var(--r-md); background:var(--card-2); }
+.mc-h { display:flex; align-items:flex-start; justify-content:space-between; gap:6px; flex-wrap:wrap; font-size:12px; color:var(--ink-2); }
+.mc-l { flex:1 1 0; min-width:0; }
+.mc-b { display:flex; align-items:baseline; gap:8px; margin-top:2px; }
+.mc-v { font-size:20px; font-weight:600; color:var(--ink); font-variant-numeric:tabular-nums; }
+.pop-side { flex:none; }
+.pop-side > .pop-btn { width:20px; height:20px; border-radius:50%; justify-content:center; border:1px solid var(--line-2); background:var(--card);
+  color:var(--ink); font-size:11px; font-weight:600; }
+.pop-side[open] { flex-basis:100%; display:flex; flex-direction:column; align-items:flex-end; }
+.pop-side .pop-body { position:static; width:auto; max-height:none; margin-top:6px; box-shadow:none; text-align:left; }
+
+/* ---- ML: forecast section ---- */
+.fcdays { gap:4px; }
+.fcdays label { padding:3px 8px; font-size:11.5px; }
+.fz-list { padding:0; margin:4px -4px 0; }
+.fz { padding:6px 4px; }
+.fz .nm { font-size:12.5px; }

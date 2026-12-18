@@ -130,18 +130,18 @@ def _base_layout(height, uirev):
 
 
 # ----------------------------------------------------------------------------- timelines
-def surge_trace(surges: pd.DataFrame) -> dict:
-    """Model-estimate markers above the bars of surge days (src/ml_surges.py), on an overlay axis [0, 1].
+def surge_trace(surges: pd.DataFrame, y: float) -> dict:
+    """Model-estimate markers at height y (above the tallest bar) over surge days (src/ml_surges.py).
     A marker sits at noon of its day, so clicking it selects exactly that day (same path as clicking a bar)."""
     s = surges[surges.is_surge]
-    hov = [f"<b>Outage surge · model estimate</b><br>{d:%a %d %b %Y}<br>"
-           f"outage <b>{a / 60:,.0f} h</b> vs expected {e / 60:,.0f} h (<b>{p:+.0f}%</b>)<br>"
-           f"robust z = {z:.1f} · driver: <b>{t}</b><br>"
-           f"events {ae:,.0f} vs {ee:,.0f} · min/event {m:.1f} vs {me:.1f}<br><i>click: show this day on the map</i>"
+    # 3 lines at most: the strip is 92 px tall and Plotly drops a hover label taller than the figure
+    hov = [f"<b>Surge {d:%a %d %b %Y}</b> · model estimate · click to map it<br>"
+           f"outage <b>{a / 60:,.0f} h</b> vs expected {e / 60:,.0f} h (<b>{p:+.0f}%</b>) · z {z:.1f}<br>"
+           f"driver: <b>{t}</b> ({ae:,.0f} vs {ee:,.0f} events · {m:.1f} vs {me:.1f} min/event)"
            for d, a, e, p, z, t, ae, ee, m, me in zip(s.date, s.actual_minutes, s.expected_minutes, s.pct_above, s.z, s.surge_type,
                                                       s.actual_events, s.expected_events, s.minutes_per_event, s.expected_minutes_per_event)]
-    return {"type": "scatter", "mode": "markers", "x": [_fmt(d + pd.Timedelta(hours=12)) for d in s.date], "y": [0.93] * len(s),
-            "xaxis": "x", "yaxis": "y2", "name": "surge", "cliponaxis": False,
+    return {"type": "scatter", "mode": "markers", "x": [_fmt(d + pd.Timedelta(hours=12)) for d in s.date], "y": [y] * len(s),
+            "xaxis": "x", "yaxis": "y", "name": "surge", "cliponaxis": False,
             "marker": {"symbol": "triangle-down", "size": 11, "color": SURGE_COLOR, "line": {"color": "#141414", "width": 1.5}},
             "selected": {"marker": {"opacity": 1}}, "unselected": {"marker": {"opacity": 1}},
             "hovertext": hov, "hoverinfo": "text", "showlegend": False}
@@ -160,8 +160,9 @@ def overview(cube: Cube, rng, hw, cmp, uirev, height: int = 118, surges: pd.Data
                 "shapes": shapes, "annotations": notes + _gap_notes(x, s["has"], C.GAP_LABEL_MIN_DAYS, "paper")})
     lay["margin"]["b"] = 22
     if surges is not None and surges.is_surge.any():
-        traces.append(surge_trace(surges))
-        lay["yaxis2"] = {"overlaying": "y", "range": [0, 1], "visible": False, "fixedrange": True}
+        top = float(np.nanmax(np.where(s["has"], s["ev"], np.nan)))
+        traces.append(surge_trace(surges, top * 1.13))
+        lay["yaxis"]["range"] = [0, top * 1.22]            # room for the markers above the tallest bar
     return {"data": traces, "layout": lay}
 
 

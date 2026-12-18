@@ -1,0 +1,51 @@
+{
+  "scored": 16112844,
+  "not_scored": 107,
+  "top_frac": 0.01,
+  "top_events": 161128,
+  "rule_flagged": 39012,
+  "top_and_rule": 25931,
+  "rule_flagged_by_model": {
+    "spatial": 38998,
+    "non-spatial": 14
+  },
+  "top_overlap_pct": 16.093416414279332,
+  "rule_recall_pct": 66.46929150005127,
+  "rule_share_all_pct": 0.24211740646157812,
+  "speed_clip_kmh": 12450.318593734437,
+  "by_model": {
+    "spatial": {
+      "events": 12709568,
+      "top": 127096
+    },
+    "non-spatial": {
+      "events": 3403276,
+      "top": 34032
+    }
+  },
+  "top_reasons": {
+    "implied speed": 105269,
+    "duration": 36355,
+    "cell density": 16767,
+    "displacement": 2737,
+    "duration mismatch": 0
+  },
+  "if_score_at_top": {
+    "spatial": 0.6169660091400146,
+    "non-spatial": 0.6416625380516052
+  },
+  "typical": {
+    "spatial": {
+      "duration_s": 90.0
+    },
+    "non-spatial": {
+      "duration_s": 188.0
+    }
+  },
+  "slider": {
+    "0.99": 0.99,
+    "0.995": 0.995,
+    "0.999": 0.999,
+    "0.9999": 0.9999
+  }
+}

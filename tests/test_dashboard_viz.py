@@ -109,7 +109,8 @@ def test_callback_returns_figure_legend_and_caps_cells():
     from dashboard import app as A
     sel = {"rng": None, "hw": None, "n": 0}
     args = ("explore", None, None, None, None, ["hex"], list(C.SEGMENT_CLASSES), list(C.DURATION_CLASSES_ALL), ["sparse"])
-    tail = (C.DASH_DEFAULT_METRIC, [], None)                             # metric, bivariate toggle, inspector store
+    tail = (C.DASH_DEFAULT_METRIC, [], None) + ((0,) if A.ANOM else ()) + ((str(A.FC_DAYS[0])[:10],) if A.FC is not None else ())
+    # metric, bivariate toggle, inspector store, ML slider, forecast day
     fig, legend, status, key, _ = A.update("auto", None, sel, *args, *tail, None, None)
     assert "r5" in status and fig["data"] and key.startswith("5:")
     assert A.update("auto", None, sel, *args, *tail, key, None)[0] is A.no_update   # same view -> nothing re-sent

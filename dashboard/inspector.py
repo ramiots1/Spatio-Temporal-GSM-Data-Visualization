@@ -13,6 +13,7 @@ from dashboard.viz import SEG_COLORS
 from src import config as C
 
 EVENTS = (C.PROCESSED_DIR / "events.parquet").as_posix()
+SCORES = C.PROCESSED_DIR / "event_scores.parquet"            # model anomaly scores (src/ml_anomaly.py); optional
 ALL_FLAGS = ["flag_missing_coords", "flag_no_location", "flag_zero_coords", "flag_outside_bbox", "flag_swapped_latlon",
              "flag_duration_mismatch", "flag_end_before_start", "flag_speed_gt_max", "flag_value_ge_30", "flag_open_event"]
 FLAG_TEXT = {
@@ -34,7 +35,8 @@ SEG_TEXT = {
     "anomalous": "a GPS / duration anomaly rule fired",
     "unknown": "only one coordinate: displacement cannot be computed",
 }
-COLS = ["event_id", "start_dt", "duration", "segment_class", "duration_class", "displacement_m", "speed_kmh", "loc_source", "flags"]
+COLS = ["event_id", "start_dt", "duration", "segment_class", "duration_class", "displacement_m", "speed_kmh", "loc_source", "flags",
+        "anomaly_score", "reason"]
 
 
 def connect():
@@ -45,13 +47,27 @@ def connect():
 
 
 # ----------------------------------------------------------------------------- WHERE clause
+STORED_RES = (5, 7, 9)                                      # events.parquet carries h3_r5 / r7 / r9; r6 and r8 are derived
+
+
+def cell_condition(res: int, h3_int: int) -> str:
+    """SQL condition selecting the events of one cell. r6 / r8 are not stored: src/aggregate.py assigns an event to
+    the r6 / r8 PARENT of its r9 cell, so the same events are the ones whose r9 cell is a child of the cell
+    (r6: 343 r9 children, r8: 7)."""
+    if res in STORED_RES:
+        return f"h3_r{res} = {int(h3_int)}"
+    import h3.api.basic_int as h3i
+    kids = h3i.cell_to_children(int(h3_int), 9)
+    return f"h3_r9 IN ({','.join(str(int(k)) for k in kids)})"
+
+
 def where(target: dict, cube, ranges, hw, segs, durs) -> tuple[str, list]:
     """SQL condition + parameters for one inspected thing under the current selection.
     target: {"kind": "cell", "res": r, "h3_int": id}  or  {"kind": "hot", "lon": x, "lat": y}
     ranges: list of (h0, h1) hour ranges (any of them); [None] = no time filter."""
     p: list = []
     if target["kind"] == "cell":
-        w = [f"h3_r{int(target['res'])} = {int(target['h3_int'])}", "NOT flag_duplicate", "NOT flag_hotspot"]
+        w = [cell_condition(int(target["res"]), int(target["h3_int"])), "NOT flag_duplicate", "NOT flag_hotspot"]
     else:
         w = ["flag_hotspot", "NOT flag_duplicate", "abs(loc_lon - ?) < 0.000001", "abs(loc_lat - ?) < 0.000001"]
         p += [float(target["lon"]), float(target["lat"])]
@@ -78,7 +94,7 @@ def where(target: dict, cube, ranges, hw, segs, durs) -> tuple[str, list]:
 def summarize(w: str, p: list) -> dict:
     con = connect()
     flag_sql = ", ".join(f"sum(CAST({f} AS INTEGER)) AS {f}" for f in ALL_FLAGS)
-    con.execute(f"CREATE TEMP TABLE t AS SELECT file_date, start_dt, duration_s, segment_class, loc_source, "
+    con.execute(f"CREATE TEMP TABLE t AS SELECT event_id, file_date, start_dt, duration_s, segment_class, loc_source, "
                 f"{', '.join(ALL_FLAGS)} FROM read_parquet('{EVENTS}') WHERE {w}", p)
     head = con.execute(f"""SELECT count(*) AS n, coalesce(sum(duration_s), 0) / 60.0 AS outage_min, count(DISTINCT file_date) AS days,
                              median(duration_s) AS med, quantile_cont(duration_s, 0.9) AS p90, avg(duration_s) AS mean,
@@ -88,9 +104,16 @@ def summarize(w: str, p: list) -> dict:
     bins = C.HIST_BINS_PER_DECADE
     hist = con.execute(f"SELECT CAST(floor(log10(greatest(duration_s, 1)) * {bins}) AS INTEGER) AS b, count(*) AS n FROM t "
                        "WHERE duration_s IS NOT NULL GROUP BY 1 ORDER BY 1").df()
-    # events per weekday (Mon=0) x hour of the selection, for a tiny "when" strip
+    ml = None
+    if SCORES.exists() and int(head["n"]):
+        lo, hi = con.execute("SELECT min(event_id), max(event_id) FROM t").fetchone()
+        ml = con.execute(f"""SELECT avg(s.anomaly_score) AS mean, max(s.anomaly_score) AS max,
+                               count(*) FILTER (WHERE s.anomaly_pct >= {1 - C.ANOMALY_TOP_FRAC}) AS n_top,
+                               mode(s.reason) FILTER (WHERE s.anomaly_pct >= {1 - C.ANOMALY_TOP_FRAC}) AS top_reason
+                             FROM t JOIN read_parquet('{SCORES.as_posix()}') s USING (event_id)
+                             WHERE s.event_id BETWEEN {int(lo)} AND {int(hi)}""").df().iloc[0].to_dict()
     con.close()
-    return {"head": head, "seg": seg, "hist": hist}
+    return {"head": head, "seg": seg, "hist": hist, "ml": ml}
 
 
 def page(w: str, p: list, page_current: int, page_size: int) -> list[dict]:
@@ -100,6 +123,14 @@ def page(w: str, p: list, page_current: int, page_size: int) -> list[dict]:
                                 coalesce(duration_class, 'n/a') AS duration_class, round(displacement_m, 0) AS displacement_m,
                                 round(implied_speed_kmh, 1) AS speed_kmh, loc_source, concat_ws(', ', {fl}) AS flags
                          FROM read_parquet('{EVENTS}') WHERE {w} ORDER BY event_id LIMIT {int(page_size)} OFFSET {int(page_current) * int(page_size)}""", p).df()
+    df["anomaly_score"], df["reason"] = None, None
+    if SCORES.exists() and len(df):
+        ids = ",".join(str(int(i)) for i in df.event_id)
+        sc = con.execute(f"""SELECT event_id, printf('%.4f', anomaly_score) AS anomaly_score,
+                                    CAST(reason AS VARCHAR) || CASE WHEN reason_z >= 0 THEN ' ↑ ' ELSE ' ↓ ' END
+                                      || printf('(%+.1f)', reason_z) AS reason
+                             FROM read_parquet('{SCORES.as_posix()}') WHERE event_id IN ({ids})""").df()
+        df = df.drop(columns=["anomaly_score", "reason"]).merge(sc, on="event_id", how="left")
     con.close()
     from dashboard import viz
     df["duration"] = [viz.fmt_duration(x) if pd.notna(x) else "n/a" for x in df.pop("duration_s")]

@@ -205,7 +205,7 @@ class Layers:
     def __init__(self, cube: Cube):
         self.cube = cube
         self._lock = threading.Lock()
-        self._seg = self._ano = None
+        self._seg = self._ano = self._ml = None
 
     def _hour_idx(self, ts: pd.Series) -> np.ndarray:
         return ((ts - self.cube.origin) / pd.Timedelta(hours=1)).to_numpy().astype(np.int64) if len(ts) else np.zeros(0, np.int64)
@@ -229,6 +229,26 @@ class Layers:
                 d = d.sample(frac=1.0, random_state=7).reset_index(drop=True)
                 self._ano = d
             return self._ano
+
+    def ml(self):
+        """Top-scored located events (src/ml_anomaly.py, model estimate); empty table if the file does not exist."""
+        with self._lock:
+            if self._ml is None:
+                f = P / "anomaly_points.parquet"
+                cols = ["hour_idx", "lon", "lat", "anomaly_score", "anomaly_pct", "reason", "reason_z", "rule_flag", "duration_s",
+                        "displacement_m", "implied_speed_kmh", "start_dt"]
+                d = pd.read_parquet(f, columns=cols) if f.exists() else pd.DataFrame(columns=cols)
+                self._ml = d.sample(frac=1.0, random_state=7).reset_index(drop=True)
+            return self._ml
+
+    def ml_points(self, hmask, bounds, min_score: float, cap: int):
+        """-> (rows to draw, number matching in view) of scored events with anomaly_score >= min_score."""
+        M = self.ml()
+        if not len(M):
+            return M, 0
+        m = hmask[M.hour_idx.to_numpy()] & self._in_view(M.lon.to_numpy(), M.lat.to_numpy(), bounds) & (M.anomaly_score.to_numpy() >= min_score)
+        idx = np.flatnonzero(m)
+        return M.iloc[idx[:cap]], len(idx)
 
     @staticmethod
     def _in_view(lon, lat, bounds):
