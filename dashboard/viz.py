@@ -247,9 +247,11 @@ def fmt_ratio(log2r: float) -> str:
 
 
 # ------------------------------------------------------------------ categorical colours (checked in tests with delta_e)
-# Searched for the dark UI with unknown = grey and anomalous / speed = coral fixed; minimum pairwise DeltaE x100 over
-# normal/protan/deutan/tritan is 8.9 for SEG_COLORS and 9.7 for FLAG_COLORS, all >= 25 from the card background.
-SEG_COLORS = {"stationary": "#b1ed64", "mobile_brief": "#6e99fd", "mobile_long": "#fda4f9", "unknown": "#8c8c8c", "anomalous": "#ff6b4a"}
+# SEG_COLORS: three shades of ONE hue (OKLCH h=265, L 0.48 / 0.66 / 0.85) for the ordered movement classes
+# stationary -> mobile < 5 min -> mobile >= 5 min (more movement = brighter), grey = unknown, red = anomalous. Searched
+# over hue / lightness / chroma: minimum pairwise DeltaE x100 over normal/protan/deutan/tritan is 9.9.
+# FLAG_COLORS: searched with speed = coral fixed: minimum 9.7. All >= 25 from the card background.
+SEG_COLORS = {"stationary": "#445c90", "mobile_brief": "#7791ca", "mobile_long": "#b7cefe", "unknown": "#707070", "anomalous": "#ff6b4a"}
 FLAG_COLORS = {"speed_gt_max": "#ff6b4a", "outside_bbox": "#3bb39c", "duration_mismatch": "#fb89e9", "zero_coords": "#f5f5f5",
                "end_before_start": "#877cf8", "swapped_latlon": "#69f6a9"}
 LINE_RAMP = ["#5a5a5a", "#7d7d7d", "#a3a3a3", "#cfcfcf", "#ffffff"]   # mobile_long lines by duration bin: dim grey -> white

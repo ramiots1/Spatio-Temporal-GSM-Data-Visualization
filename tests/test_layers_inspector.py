@@ -100,11 +100,25 @@ def test_inspector_hotspot_explanation_data(app):
 
 def test_class_chart(app):
     from dashboard import charts
-    f = charts.class_chart(app.CUBE, None, None, None, "share", "u")
-    assert f["layout"]["barnorm"] == "fraction" and len(f["data"]) == 6
-    assert len(f["data"][-1]["x"]) == 62                                    # hatched no-data days
-    f = charts.class_chart(app.CUBE, (24 * 60, 24 * 61), None, None, "count", "u")
-    assert len(f["data"][0]["x"]) == 24 and "barnorm" not in f["layout"]
+    f = charts.class_chart(app.CUBE, None, None, None, "week", "u")
+    bars = [t for t in f["data"] if t["type"] == "bar"]
+    assert len(bars) == 5 and abs(sum(b["x"][0] for b in bars) - 1) < 1e-9          # (a) one 100% bar for the period
+    lines = [t for t in f["data"] if t["type"] == "scatter"]
+    assert len(lines) == 5 and all(t["showlegend"] for t in lines)                  # (b) weekly share per class
+    assert any(v is None for v in lines[0]["y"])                                    # Oct-Nov weeks: a gap, never 0
+    f = charts.class_chart(app.CUBE, None, None, None, "hour", "u")
+    assert all(len(t["x"]) == 24 for t in f["data"] if t["type"] == "scatter")      # (c) by hour of day
+    f = charts.class_chart(app.CUBE, (24 * 60, 24 * 61), None, None, "week", "u")  # 1 day: weekly lines impossible
+    assert all(len(t["x"]) == 24 for t in f["data"] if t["type"] == "scatter")
+
+
+def test_class_palette_is_one_hue_ordered():
+    lab = {k: viz._lab(c, "normal") for k, c in viz.SEG_COLORS.items()}
+    hue = lambda v: np.degrees(np.arctan2(v[2], v[1]))
+    blues = [lab[k] for k in ("stationary", "mobile_brief", "mobile_long")]
+    assert max(hue(v) for v in blues) - min(hue(v) for v in blues) < 8                  # one hue ...
+    assert blues[0][0] < blues[1][0] < blues[2][0]                                       # ... ordered by lightness
+    assert np.hypot(*lab["unknown"][1:]) < 0.01                                          # unknown = grey
 
 
 @pytest.mark.parametrize("colors,floor", [(viz.SEG_COLORS, 8), (viz.FLAG_COLORS, 8)])

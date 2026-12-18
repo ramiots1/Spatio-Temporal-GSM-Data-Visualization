@@ -75,7 +75,7 @@ def test_charts_build_and_show_gaps(cube):
     assert grain == "daily"
     cal = charts.calendar(cube, None, None, None, "ev", "t")
     assert np.nansum(np.array(cal["data"][1]["z"], dtype=float)) == 62                      # grey "no data" cells
-    hm = charts.heatmap(cube, None, {(1, 8)}, None, "rate", "t")
+    hm = charts.heatmap(cube, None, {(1, 8)}, None, "share", "t")
     assert hm["data"][2]["x"] == [8] and hm["data"][1]["selectedpoints"] == [2 * 24 + 8]    # rows: Sun, Mon, Tue ... so Tue = row 2
     assert charts.hw_label({(0, 8), (0, 9), (1, 8), (1, 9)}) == "Mon, Tue · 08-09 h"
 

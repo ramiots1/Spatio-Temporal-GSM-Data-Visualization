@@ -138,7 +138,7 @@ def _window_table(res: int, rng, hw, ck):
 
 def _compare_table(res: int, A, B, hw, ck):
     prepare(res)
-    WA, WB = CUBE.window(A, hw, res, _cls(ck)), CUBE.window(B, hw, res, _cls(ck))
+    WA, WB = CUBE.window(A, hw, res, _cls(ck), skip_partial=True), CUBE.window(B, hw, res, _cls(ck), skip_partial=True)
     nA, nB = WA["n"], WB["n"]
     enough = (nA + nB) >= C.CMP_MIN_EVENTS
     keep = np.where(enough)[0]
@@ -435,8 +435,9 @@ def surge_key() -> list:
                 html.P(f"Expected = median of the same weekday over the previous {C.SURGE_LOOKBACK_WEEKS} weeks (days without a file "
                        f"ignored, at least {C.SURGE_MIN_HISTORY} needed). Surge when (actual - expected) / (1.4826 x MAD) > {C.SURGE_Z:g}. "
                        "Weekday-aware because Fridays and Saturdays have far fewer vehicles."),
-                html.P("Holidays and the near-empty files of 9-16 Dec 2023 are never used as reference days. The 'driver' says whether "
-                       "the extra time came from more events or longer events. Click a marker to show that day on the map."),
+                html.P(f"Partial days (a file with < {C.PARTIAL_DAY_FRAC:.0%} of a typical day's rows: holidays and the near-empty files of "
+                       "9-16 Dec 2023) are neither scored nor used as reference days. The 'driver' says whether the extra time came from "
+                       "more events or longer events. Click a marker to show that day on the map."),
                 html.P("Fleet-wide signal: a surge can simply mean more vehicles were driving, not worse coverage.", className="muted"),
             ], cls="pop-up", title="How surges are detected")]
 
@@ -558,7 +559,10 @@ def kpis_explore(t: dict, filt: dict | None = None, scoped: bool = False) -> htm
         _card("Mean outage", f"{mean_min:.1f} min" if ev else "n/a", "per event", [html.Div(f"whole history: {TOTAL['outage_h'] * 60 / TOTAL['events']:.1f} min", className="s")]),
         _card("Flagged anomalous", f"{anom / ev:.2%}" if ev else "n/a", f"{anom:,.0f} events", [html.Div("GPS / duration rule fired", className="s")]),
         _card("Days with data", f"{t['days_data']} / {t['days_total']}", "in range",
-              [html.Div(f"{t['days_total'] - t['days_data']} without a file: no data, not 0", className="s")]),
+              [html.Div(f"{t['days_total'] - t['days_data']} without a file: no data, not 0"
+                        + (f" · {t['days_partial']} partial" if t.get("days_partial") else ""), className="s",
+                        title="Partial day: a file with < 20% of a typical day's rows (holiday or incomplete file); "
+                              "shown, but left out of baselines and comparisons")]),
     ], className="kpis")
 
 
@@ -778,6 +782,23 @@ def sparklines(cells: list[int]) -> dict[int, tuple[np.ndarray, np.ndarray]]:
     return {c: (_SPARK[c], week_has) for c in cells}
 
 
+_COUNTS: dict = {}
+
+
+def cell_daily_counts(cells: list[int]) -> dict[int, np.ndarray]:
+    """Daily events of r7 cells over the full history (cell_daily_r7 is sparse: a missing day with a file = 0 events)."""
+    need = [c for c in cells if c not in _COUNTS]
+    if need:
+        con = inspector.connect()
+        ids = ",".join(str(int(c)) for c in need)
+        df = con.execute(f"SELECT h3_int, date, n_events FROM '{(P / 'cell_daily_r7.parquet').as_posix()}' WHERE h3_int IN ({ids})").df()
+        day = ((pd.to_datetime(df.date) - CUBE.origin) / pd.Timedelta(days=1)).round().astype(int).to_numpy()
+        for c in need:
+            k = df.h3_int.to_numpy() == c
+            _COUNTS[c] = np.bincount(day[k], df.n_events.to_numpy()[k], CUBE.n_days).astype(float)
+    return {c: _COUNTS[c] for c in cells}
+
+
 def top_dead_zones(view: tuple) -> tuple[pd.DataFrame, str]:
     """The TOP_DZ_N r7 cells with the most outage time among high-confidence cells, in the current time / hour / class
     selection. Compare mode ranks period B."""
@@ -920,6 +941,7 @@ SIDEBAR = html.Aside([
         html.Button("A ← brushed range", id="set-a", n_clicks=0, className="btn sm"),
         html.Div([html.Span("B", className="ab b"), date_range("pb", *C.CMP_DEFAULT_B)], className="prow"),
         html.Button("B ← brushed range", id="set-b", n_clicks=0, className="btn sm"),
+        html.Div(id="cmp-align", className="hint"),
         html.P(["Map = change of each cell's SHARE of its period's events ", tip(CMP_TIP)], className="hint"),
     ], id_="cmpbox", style={"display": "none"}),
     section("Layers", pills("layers", [{"label": "Hexagons", "value": "hex"}, {"label": "Long segments", "value": "seg"},
@@ -1015,29 +1037,59 @@ app.layout = html.Div([
         ], className="dock"),
     ], className="hero"),
     html.Div([
-        card([card_head("Detail", html.Span(id="dt-cap", className="hint")), _graph("dt", 280),
-              html.Div([html.Span(className="key-sw hatch"), "no data (no file: never zero)", html.Span(className="key-sw wk"), "Fri/Sat (weekend: fewer vehicles)"],
-                       className="keys")]),
+        card([card_head("Detail", html.Span(id="dt-cap", className="hint"),
+                        tip("Top: events per day with a 7-day rolling mean over the usable days only (missing and partial days are skipped, "
+                            "never read as 0). Bottom: mean minutes per event with the p25-p75 band of event durations. Minutes per day are "
+                            "not shown: they are events x minutes per event, so they mostly repeat the top panel (fleet activity). "
+                            "In compare mode A and B are overlaid, aligned by weekday.")),
+              _graph("dt", 280),
+              html.Div([html.Span(className="key-sw hatch"), "no data (no file: never zero)", html.Span(className="key-sw phatch"),
+                        f"partial day (file < {C.PARTIAL_DAY_FRAC:.0%} of a typical day: left out of baselines)",
+                        html.Span(className="key-sw wk"), "Fri/Sat (weekend: fewer vehicles)"], className="keys")]),
         card([
             card_head("Stationary vs mobile events",
-                      pills("cc-mode", [{"label": "Share", "value": "share"}, {"label": "Counts", "value": "count"}], "share"),
-                      tip("Stationary = start and end within 250 m (a vehicle that stayed in place); mobile = it moved. The share view removes fleet volume: "
-                          "a change here is a change in the kind of outage, not in how many vehicles were out. Follows the time range and hours selection.")),
-            _graph("cc", 240),
+                      pills("cc-mode", [{"label": "Weekly", "value": "week"}, {"label": "By hour of day", "value": "hour"}], "week"),
+                      tip("Stationary = start and end within 250 m (the vehicle stayed in place); mobile = it moved, split at 5 min. Top bar: "
+                          "the class mix of the whole selection. Lines: each class's share per week (weeks with at least "
+                          f"{C.CLASS_WEEK_MIN_DAYS} usable days) or per hour of day. Shares remove fleet volume: a change here is a change in "
+                          "the kind of outage, not in how many vehicles were out. Follows the time range and hours selection.")),
+            _graph("cc", 300),
         ]),
         html.Div([
             card([
-                card_head("Calendar", pills("cal-metric", [{"label": "Events", "value": "ev"}, {"label": "Outage min", "value": "out"},
-                                                           {"label": "Min / event", "value": "mean"}, {"label": "vs typical day", "value": "typ"}], "ev")),
+                card_head("Calendar", pills("cal-metric", [{"label": "vs typical day", "value": "typ"}, {"label": "Events", "value": "ev"},
+                                                           {"label": "Outage min", "value": "out"}, {"label": "Min / event", "value": "mean"}], "typ"),
+                          tip(f"'vs typical day' = the day's events / the median of the same weekday over the previous {C.CAL_TYPICAL_WEEKS} weeks "
+                              "(days with a file, partial days left out). Teal = fewer events than a typical day of that weekday, grey = typical, "
+                              "red-orange = more. Comparing a day with its own weekday removes the weekend effect (Fri/Sat have far fewer vehicles); "
+                              "raw events mostly show how many vehicles drove (exposure), not coverage.")),
                 _graph("cal", 218),
-                html.Div([html.Span(className="key-sw grey"), "no data (no file for that day) · click a day to select it"], className="keys"),
+                html.Div([html.Span(className="key-sw nodata"), "no data (no file)", html.Span(className="key-sw pdot"), "partial day",
+                          html.Span(className="key-sw nobase"), "no baseline yet · click a day to select it"], className="keys"),
             ]),
             card([
-                card_head("Weekday × hour", pills("heat-mode", [{"label": "Events / hour", "value": "rate"}, {"label": "Share of weekday", "value": "share"}], "rate")),
+                card_head("Weekday × hour", pills("heat-mode", [{"label": "Share of weekday", "value": "share"}, {"label": "Mean min / event", "value": "dur"}], "share"),
+                          tip("Share of weekday: each cell = mean events in that hour / mean events of that weekday, so every ROW sums to 100%. "
+                              "Raw counts would mostly show that Friday has about 1/8 and Saturday 1/3 of a Sun-Thu day's events (fewer vehicles: exposure); the row share compares "
+                              "the SHAPE of each day instead. Mean min / event: average duration of the events starting in that hour (does not "
+                              "depend on how many vehicles drove). Averages over the days with data in the selection; partial days left out.")),
                 _graph("hm", 218),
                 html.Div("Drag a box (or click) to select hours; shift adds.", className="keys"),
             ]),
         ], className="two"),
+        card([
+            card_head("Top dead zones over time",
+                      tip("One row per cell of the 'Top dead zones' list (high confidence, same selection and filters), named by the nearest town. "
+                          "Each day = the cell's events / its own median daily events (usable days of the full history), folded into a horizon "
+                          "chart: red-orange = more events than usual for that cell, teal = fewer; the brighter band = beyond x2 (or x1/2). "
+                          "Fri/Sat show as teal stripes: fewer vehicles, not better coverage. Hatched = no data, light hatch = partial day. "
+                          "Click a row to show the cell on the map."),
+                      sub="daily events relative to each cell's own median · click a row to show it on the map"),
+            dcc.Loading(_graph("hz", 340), type="dot", color="#9a9a9a", delay_show=300),
+            html.Div([html.Span(className="key-sw hz-n2"), html.Span(className="key-sw hz-n1"), "fewer than usual (x1/4, x1/2)",
+                      html.Span(className="key-sw hz-p1"), html.Span(className="key-sw hz-p2"), "more (x2, x4)",
+                      html.Span(className="key-sw hatch"), "no data", html.Span(className="key-sw phatch"), "partial day"], className="keys"),
+        ]),
         html.Div("Analysis set: duplicates and repeated-coordinate hotspots excluded. Cell confidence uses distinct active days "
                  "because events of one day are mostly one vehicle. Method and numbers: REPORT.md.", className="foot"),
     ], className="below"),
@@ -1112,10 +1164,32 @@ def set_period(_a, _b, sel):
     return no_update, no_update, s, e
 
 
+def aligned_periods(a0, a1, b0, b1):
+    """(A, B): B moved to A's start weekday with A's length (CMP_ALIGN_WEEKDAY), so both hold the same weekdays."""
+    A, B = period(a0, a1), period(b0, b1)
+    if C.CMP_ALIGN_WEEKDAY and A and B:
+        B = CUBE.align_weekday(A, B)
+    return A, B
+
+
 def _cmp(vmode, a0, a1, b0, b1):
     if vmode != "compare":
         return None
-    return {"A": period(a0, a1), "B": period(b0, b1)}
+    A, B = aligned_periods(a0, a1, b0, b1)
+    return {"A": A, "B": B}
+
+
+def align_note(a0, a1, b0, b1):
+    A, B0 = period(a0, a1), period(b0, b1)
+    if not (A and B0):
+        return ""
+    B = CUBE.align_weekday(A, B0) if C.CMP_ALIGN_WEEKDAY else B0
+    t = lambda h: CUBE.ts(h)
+    same = B == B0
+    return [html.B("B aligned to A by weekday: "), f"{t(B[0]):%a %d %b %Y} → {t(B[1] - 1):%a %d %b %Y}",
+            "" if same else f" (picked {t(B0[0]):%a %d %b} → {t(B0[1] - 1):%a %d %b}).",
+            f" Both periods start on a {t(A[0]):%A} and last {(A[1] - A[0]) // 24} days, so they hold the same weekdays "
+            "(Fri/Sat together have about 4x fewer events: fewer vehicles). Partial days are left out of both."]
 
 
 def filtered_totals(rng, hw, ck) -> dict | None:
@@ -1129,7 +1203,7 @@ def filtered_totals(rng, hw, ck) -> dict | None:
 @app.callback(Output("kpis", "children"), Output("ov", "figure"), Output("dt", "figure"), Output("cal", "figure"), Output("hm", "figure"),
               Output("cc", "figure"), Output("cmpbox", "style"), Output("dt-cap", "children"), Output("notes", "children"),
               Output("tl-range", "children"), Output("tl-hours", "children"), Output("tl-hours", "style"), Output("clear-hw", "style"),
-              Output("clear-rng", "disabled"),
+              Output("clear-rng", "disabled"), Output("cmp-align", "children"),
               Input("sel", "data"), Input("vmode", "value"), Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"),
               Input("pb", "end_date"), Input("cal-metric", "value"), Input("heat-mode", "value"), Input("cc-mode", "value"),
               Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"))
@@ -1146,7 +1220,7 @@ def views(sel, vmode, a0, a1, b0, b1, metric, hmode, ccmode, f_seg, f_dur, f_opt
     hm = charts.heatmap(CUBE, rng, hw, cmp_, hmode, "hm" + tok + hmode)
     cc = charts.class_chart(CUBE, rng, hw, cmp_, ccmode, "cc" + tok + ccmode)
     if cmp_:
-        ta, tb = CUBE.totals(cmp_["A"], hw), CUBE.totals(cmp_["B"], hw)
+        ta, tb = CUBE.totals(cmp_["A"], hw, skip_partial=True), CUBE.totals(cmp_["B"], hw, skip_partial=True)
         k = kpis_compare(ta, tb)
         nt = notes({"events": ta["events"] + tb["events"], "unlocated": ta["unlocated"] + tb["unlocated"],
                     "data_hours": ta["data_hours"] + tb["data_hours"]}, " in periods A + B")
@@ -1158,15 +1232,17 @@ def views(sel, vmode, a0, a1, b0, b1, metric, hmode, ccmode, f_seg, f_dur, f_opt
         rtxt = describe_range(rng)
     cap = f"{describe_range(rng)} · {grain} bars" + (f" · hours {charts.hw_label(hw)}" if hw else "")
     show = {"display": "inline-flex"} if hw else {"display": "none"}
+    if cmp_:
+        cap = f"A {describe_range(cmp_['A'])} vs B {describe_range(cmp_['B'])} · aligned by weekday" + (f" · hours {charts.hw_label(hw)}" if hw else "")
     return (k, ov, dt, cal, hm, cc, {"display": "block" if vmode == "compare" else "none"}, cap, nt, rtxt,
-            ["Hours: ", charts.hw_label(hw)] if hw else "", show, show, rng is None)
+            ["Hours: ", charts.hw_label(hw)] if hw else "", show, show, rng is None, align_note(a0, a1, b0, b1))
 
 
 def view_spec(vmode, sel, a0, a1, b0, b1, ck=None) -> tuple:
     rng = tuple(sel["rng"]) if sel["rng"] else None
     hw = frozenset(tuple(x) for x in sel["hw"]) if sel["hw"] else None
     if vmode == "compare":
-        A, B = period(a0, a1), period(b0, b1)
+        A, B = aligned_periods(a0, a1, b0, b1)
         if A and B:
             return ("cmp", A, B, hw, ck)
     if rng or hw or ck:
@@ -1242,26 +1318,43 @@ def update(mode, relayout, sel, vmode, a0, a1, b0, b1, layers, f_seg, f_dur, f_o
     return fig, legend(res, sc, view[0], extra, info, hex_on), status, key, mnote
 
 
-@app.callback(Output("dz-list", "children"), Output("dz-scope", "children"),
+@app.callback(Output("dz-list", "children"), Output("dz-scope", "children"), Output("hz", "figure"),
               Input("sel", "data"), Input("vmode", "value"), Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"),
               Input("pb", "end_date"), Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"))
 def dead_zones(sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt):
     fl = parse_filters(f_seg, f_dur, f_opt)
     view = view_spec(vmode, sel, a0, a1, b0, b1, cls_key(fl))
     t, scope = top_dead_zones(view)
+    rng_h = view[2] if view[0] == "cmp" else (view[1] if view[0] == "win" else None)
     if t.empty:
-        return html.Div("No high-confidence cell in this selection.", className="empty"), f"Ranked by total outage · {scope}"
+        return (html.Div("No high-confidence cell in this selection.", className="empty"), f"Ranked by total outage · {scope}",
+                charts.horizon(CUBE, [], rng_h, "hz"))
     sp = sparklines([int(x) for x in t.h3_int])
     rows = [dz_row(i + 1, r, sp[int(r.h3_int)]) for i, (_, r) in enumerate(t.iterrows())]
-    return rows, f"Ranked by total outage time · r{C.TOP_DZ_RES} cells · {scope}" + (" · class filters on" if cls_key(fl) else "")
+    cnt = cell_daily_counts([int(x) for x in t.h3_int])
+    hz_rows = [{"h3": r.h3, "label": f"{i + 1}. {geo.place_name(r.lat, r.lon)}", "counts": cnt[int(r.h3_int)]} for i, (_, r) in enumerate(t.iterrows())]
+    hz = charts.horizon(CUBE, hz_rows, rng_h, f"hz{view}")
+    return rows, f"Ranked by total outage time · r{C.TOP_DZ_RES} cells · {scope}" + (" · class filters on" if cls_key(fl) else ""), hz
+
+
+def _hz_h3(click) -> str | None:
+    pts = (click or {}).get("points") or []
+    cd = pts[0].get("customdata") if pts else None
+    return cd if isinstance(cd, str) else None
 
 
 @app.callback(Output("cam", "data"), Output("map", "relayoutData"), Input({"type": "dz", "h3": ALL}, "n_clicks"),
-              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), State("cam", "data"), prevent_initial_call=True)
+              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), Input("hz", "clickData"),
+              State("cam", "data"), prevent_initial_call=True)
 def fly(_clicks, *rest):
     cam = rest[-1]
     t = ctx.triggered_id
-    if not isinstance(t, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):
+    if t == "hz":
+        h = _hz_h3(rest[-2])
+        if not h:
+            return no_update, no_update
+        t = {"type": "dz", "h3": h}
+    elif not isinstance(t, dict) or not (ctx.triggered and ctx.triggered[0].get("value")):
         return no_update, no_update
     import h3.api.basic_int as h3i
     lat, lon = h3i.cell_to_latlng(int(t["h3"], 16))
@@ -1295,13 +1388,15 @@ def _hot_box(h: pd.Series) -> html.Div:
 @app.callback(Output("insp-body", "children"), Output("insp", "data"), Output("insp-table-box", "style"), Output("insp-table", "page_current"),
               Output("insp-table-title", "children"), Output("drawer", "className"),
               Input("map", "clickData"), Input({"type": "dz", "h3": ALL}, "n_clicks"),
-              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), Input("sel", "data"), Input("vmode", "value"),
+              *([Input({"type": "fz", "h3": ALL}, "n_clicks")] if FC is not None else []), Input("hz", "clickData"),
+              Input("sel", "data"), Input("vmode", "value"),
               Input("pa", "start_date"), Input("pa", "end_date"), Input("pb", "start_date"), Input("pb", "end_date"),
               Input("f-seg", "value"), Input("f-dur", "value"), Input("f-opt", "value"), Input("drawer-close", "n_clicks"),
               State("insp", "data"), prevent_initial_call=True)
 def inspect(click, _dz, *rest):
     if FC is not None:
         rest = rest[1:]
+    hz_click, *rest = rest
     sel, vmode, a0, a1, b0, b1, f_seg, f_dur, f_opt, _close, cur = rest
     trig = ctx.triggered_id
     skip = (no_update,) * 6
@@ -1319,6 +1414,11 @@ def inspect(click, _dz, *rest):
             target = {"kind": "hot", "lon": cd[0], "lat": cd[1]}
         else:
             return skip                                                         # a line / point / empty map was clicked
+    elif trig == "hz":
+        h = _hz_h3(hz_click)
+        if not h:
+            return skip
+        target = {"kind": "cell", "res": C.TOP_DZ_RES, "h3_int": int(h, 16), "h3": h}
     elif isinstance(trig, dict) and trig.get("type") in ("dz", "fz"):
         if not (ctx.triggered and ctx.triggered[0].get("value")):
             return skip                                                         # the list was just re-rendered

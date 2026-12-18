@@ -94,6 +94,22 @@ CMP_MIN_EVENTS = 30                        # cells with fewer events (A + B) are
 CMP_LOG2_BREAKS = (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0)   # 7 classes: <= -2 ... > 2 (x4, x2, x1.4 ...)
 CMP_DEFAULT_A = ("2023-03-01", "2023-03-30")          # March 2023 vs March 2024: same season, 30 days with data each
 CMP_DEFAULT_B = ("2024-03-01", "2024-03-30")
+# Period B is ALIGNED TO A BY WEEKDAY: its start moves to the nearest day with A's start weekday and it gets A's
+# length, so both periods hold the same weekdays (Fri/Sat together have ~4x fewer events than Sun-Thu).
+CMP_ALIGN_WEEKDAY = True
+
+# --- Time views (src/time_stats.py, dashboard/charts.py) --------------------------------------------------------
+# Partial day: a day WITH a file but fewer than this fraction of the typical raw rows of its weekday (median over the
+# days with a file). Drawn with a light hatch; never used in a baseline (rolling mean, "vs typical day", surges) nor in
+# period comparisons. 14 days: the December 2023 collection hole and 7 public holidays.
+PARTIAL_DAY_FRAC = 0.2
+ROLLING_DAYS = 7                           # detail timeline: trailing rolling mean of events/day ...
+ROLLING_MIN_DAYS = 4                       # ... over the usable days (file, not partial) of the window; fewer = gap
+CAL_TYPICAL_WEEKS = 6                      # calendar "vs typical day": median of the same weekday over the previous 6 weeks
+CAL_TYPICAL_MIN = 3                        # ... with at least 3 usable days, otherwise "no baseline"
+CAL_RATIO_CLIP_LOG2 = 1.0                  # colour scale saturates at x0.5 / x2
+CLASS_WEEK_MIN_DAYS = 4                    # weekly class shares need >= 4 usable days in the week, else a gap
+HORIZON_BANDS = 2                          # dead zones over time: 2 bands per side, 1 log2 unit each (x2, x4)
 
 # --- Layers, filters, inspector (dashboard) -------------------------------------------------------
 DURATION_CLASSES_ALL = DURATION_CLASS_LABELS + ("no duration",)       # 107 events have no TotalDuration
@@ -112,8 +128,8 @@ SURGE_MAD_SCALE = 1.4826                   # MAD -> sigma for normal data
 SURGE_MAD_FLOOR_FRAC = 0.05                # MAD never below 5 % of the median (a flat history would give z = inf)
 SURGE_Z = 3.0                              # robust z above this on outage minutes = surge
 SURGE_TYPE_Z = 2.0                         # driver test: events and/or minutes-per-event robust z above this
-SURGE_LOW_ACTIVITY = 0.2                   # a day with < 20 % of a typical same-weekday day's events (holiday or partial
-                                           # file, e.g. 9-16 Dec 2023) is scored but never used as a reference day
+# Partial days (PARTIAL_DAY_FRAC, above: holidays and the near-empty files of 9-16 Dec 2023) are neither scored nor
+# used as reference days.
 
 # --- ML step A: anomaly scoring (src/ml_anomaly.py) --------------------------------------------------------------
 SEED = 42                                  # every random choice in the ML steps (samples, models)

@@ -14,7 +14,8 @@ def _daily(n=120, seed=0):
     base = np.where(np.isin(wd, C.WEEKEND_DAYS), 20_000.0, 200_000.0)        # weekend: far fewer vehicles
     minutes = base * rng.normal(1, 0.03, n)
     events = minutes / 4 * rng.normal(1, 0.02, n)
-    return pd.DataFrame({"date": dates, "has_file": True, "outage_minutes": minutes, "n_events": events, "activity_index": 1.0})
+    return pd.DataFrame({"date": dates, "has_file": True, "outage_minutes": minutes, "n_events": events, "activity_index": 1.0,
+                         "n_raw_rows": events})
 
 
 def test_no_leakage_future_values_do_not_change_past_baseline():
@@ -56,6 +57,18 @@ def test_reference_mask_excludes_holidays_from_history():
     with_mask = S.weekday_baseline(v, reference=ref)
     assert with_mask.expected.iloc[49] == 100.0
     assert with_mask.z.iloc[42] < -3                          # the holiday itself is still scored
+
+
+def test_partial_days_are_neither_scored_nor_reference():
+    d = _daily()
+    d.loc[70, ["n_raw_rows", "n_events", "outage_minutes"]] = d.loc[70, ["n_raw_rows", "n_events", "outage_minutes"]] * 0.05
+    d.loc[71, ["n_raw_rows", "n_events", "outage_minutes"]] = d.loc[71, ["n_raw_rows", "n_events", "outage_minutes"]] * 50
+    s = S.detect(d)
+    assert s.loc[70, "is_partial"] and np.isnan(s.loc[70, "z"]) and not s.loc[70, "is_surge"]
+    assert not s.loc[71, "is_partial"] and s.loc[71, "is_surge"]               # a big day is a surge, never "partial"
+    gone = _daily()
+    gone.loc[70, ["has_file", "outage_minutes", "n_events"]] = [False, np.nan, np.nan]
+    assert s.loc[77, "expected_minutes"] == S.detect(gone).loc[77, "expected_minutes"]   # = as if day 70 had no file
 
 
 def test_detect_finds_injected_surge_and_types_it():

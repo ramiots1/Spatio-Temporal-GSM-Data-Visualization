@@ -11,8 +11,9 @@ Only PAST days enter the expectation (no leakage), and days without a file stay 
 "quiet" reference value. The same robust z is computed for the event count and for minutes per event, which says what
 drove a surge: "more events", "longer events" or "both".
 
-Days with activity_index < SURGE_LOW_ACTIVITY (public holidays, and the near-empty files of 9-16 Dec 2023) are scored
-but never used as reference days: otherwise one broken week makes the following normal weeks look like surges.
+Partial days (a file with < PARTIAL_DAY_FRAC of the typical same-weekday raw rows: public holidays and the near-empty
+files of 9-16 Dec 2023, see src/time_stats.day_quality) are neither scored nor used as reference days: a reference
+would make the following normal weeks look like surges, and a score would only say "this file is nearly empty".
 
 Reads daily.parquet, writes surges.parquet.
 """
@@ -24,6 +25,7 @@ import numpy as np
 import pandas as pd
 
 from src import config as C
+from src.time_stats import day_quality
 
 P = C.PROCESSED_DIR
 
@@ -90,11 +92,13 @@ def detect(daily: pd.DataFrame) -> pd.DataFrame:
     minutes = d["outage_minutes"].where(has)                     # no file => NaN, never 0
     events = d["n_events"].where(has)
     mpe = (minutes / events).where(events > 0)
-    low = (d["activity_index"] < C.SURGE_LOW_ACTIVITY).fillna(False).astype(bool)
-    ref = ~low                                                   # holidays / partial files never become reference days
+    q = day_quality(daily).set_index("date").reindex(d["date"])
+    partial = q["is_partial"].fillna(False).to_numpy(bool)
+    ref = ~partial                                               # holidays / partial files never become reference days ...
+    minutes, events, mpe = (x.where(~partial) for x in (minutes, events, mpe))   # ... and are not scored either
     bm, be, bp = (weekday_baseline(x, reference=ref) for x in (minutes, events, mpe))
     out = pd.DataFrame({
-        "date": d["date"], "has_file": has, "low_activity": low,
+        "date": d["date"], "has_file": has, "is_partial": partial,
         "actual_minutes": minutes, "expected_minutes": bm["expected"], "z": bm["z"], "n_history": bm["n_history"],
         "actual_events": events, "expected_events": be["expected"], "z_events": be["z"],
         "minutes_per_event": mpe, "expected_minutes_per_event": bp["expected"], "z_minutes_per_event": bp["z"],
@@ -112,10 +116,10 @@ def main() -> None:
     s.to_parquet(P / "surges.parquet", index=False)
     scored = s.z.notna()
     print(f"surges.parquet: {len(s)} days, {int(s.has_file.sum())} with a file, {int(scored.sum())} with an expectation "
-          f"({int((s.has_file & ~scored).sum())} days with a file lack >= {C.SURGE_MIN_HISTORY} same-weekday days in the "
+          f"({int((s.has_file & ~scored & ~s.is_partial).sum())} non-partial days with a file lack >= {C.SURGE_MIN_HISTORY} same-weekday days in the "
           f"previous {C.SURGE_LOOKBACK_WEEKS} weeks)")
-    print(f"low-activity days (scored, never a reference): {int(s.low_activity.sum())}: "
-          f"{', '.join(str(x.date()) for x in s.date[s.low_activity])}")
+    print(f"partial days (not scored, never a reference): {int(s.is_partial.sum())}: "
+          f"{', '.join(str(x.date()) for x in s.date[s.is_partial])}")
     print(f"surges (z > {C.SURGE_Z}): {int(s.is_surge.sum())}   by type: {s[s.is_surge].surge_type.value_counts().to_dict()}")
     top = s[s.is_surge].nlargest(10, "z")
     pd.set_option("display.width", 200)

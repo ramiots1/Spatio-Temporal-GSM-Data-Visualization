@@ -223,6 +223,12 @@ h1 { font-size:18px; letter-spacing:-.01em; white-space:nowrap; }
 .key-sw.hatch { background:repeating-linear-gradient(135deg,#5e5e5e 0 2px,#1c1c1c 2px 5px); }
 .key-sw.grey { background:#3a3a3a; }
 .key-sw.wk { background:#34507c; margin-left:10px; }
+.key-sw.phatch { background:repeating-linear-gradient(135deg,#a3a3a3 0 1px,transparent 1px 7px); border:1px solid #3a3a3a; margin-left:10px; }
+.key-sw.nodata { background:linear-gradient(135deg,#202020 46%,#6a6a6a 46% 54%,#202020 54%); }
+.key-sw.pdot { background:linear-gradient(135deg,transparent 46%,#bdbdbd 46% 54%,transparent 54%); border:1px dotted #555; margin-left:10px; }
+.key-sw.nobase { border:1px dotted #7a7a7a; margin-left:10px; }
+.key-sw.hz-n2 { background:#4ecfd4; } .key-sw.hz-n1 { background:#1e8589; margin-left:2px; }
+.key-sw.hz-p1 { background:#a3634f; margin-left:10px; } .key-sw.hz-p2 { background:#f7a085; margin-left:2px; }
 .foot { color:var(--faint); font-size:12px; margin-top:8px; text-align:center; }
 
 /* ---- tooltips (hover AND keyboard focus) */
