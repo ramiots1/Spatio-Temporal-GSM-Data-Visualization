@@ -22,7 +22,7 @@ All numbers below come from `python -m src.eda` (full log: `docs/eda_output.txt`
 **Durations**
 - `TotalDuration` always matches HH:MM:SS (0 unparseable) and equals end - start exactly in 16,113,725 rows. 3 rows have end before start (e.g. 08/03/2023 16:19:54 -> 16:15:50, duration 00:04:04): data errors.
 - Quantiles (s): p5 21, median 110, p75 254, p95 727, p99 1,410, p99.9 2,826; mean 212. Max 2,757,028 s (~31.9 days).
-- 4,075 events last 0 s; 6,551 last >= 1 h; 51 last >= 24 h. Those 51 are not continuous outages: 54.9% have no start coordinate and none has start == end, and the longest ones sit at the same spot (0.2327 , 29.2568) -> these look like a vehicle parked in a dead area for weeks.
+- 4,075 events last 0 s; 6,551 last >= 1 h; 51 last >= 24 h. Those 51 are not continuous outages: 54.9% have no start coordinate and none has start == end, and 4 of the 8 longest start at the same spot (0.2327 , 29.2568), lasting 13-32 days -> these look like a vehicle parked in a dead area.
 
 **Coordinates**
 - Longitude-first confirmed: 0 rows parse only when swapped; 12,710,642 start and 16,096,966 end coordinates are valid lon,lat. 0 unparseable.
@@ -39,7 +39,7 @@ All numbers below come from `python -m src.eda` (full log: `docs/eda_output.txt`
 **Time patterns and fleet activity**
 - Mean events per file: Mon 61,220, Tue 63,746, Wed 60,665, Thu 60,814, **Fri 8,145**, **Sat 22,596**, Sun 61,942. Fri+Sat average 15,445 vs 61,670 on other days (ratio 0.25; Friday 0.13, Saturday 0.37). The Fri/Sat dip is the dominant signal and is fleet activity, not network quality.
 - Daily events range 14 -> 76,364 (median 60,395).
-- Hour profile (start hour, share of day): on non-weekend days 10-11h peaks at ~11.4% each and 8-15h holds ~70%; on Fri/Sat the profile is flatter, with more evening events (17-21h: 5.4% / 4.8% / 3.8% / 3.1% / 2.4% vs 3.4% / 2.2% / 1.5% / 1.1% / 0.8%) and a higher night share.
+- Hour profile (start hour, share of day): on non-weekend days 10-11h peaks at ~11.4% each and 8-15h holds ~80% (80.3%); on Fri/Sat the profile is flatter, with more evening events (17-21h: 5.4% / 4.8% / 3.8% / 3.1% / 2.4% vs 3.4% / 2.2% / 1.5% / 1.1% / 0.8%) and a higher night share.
 - **Data holes inside present months**: 2023-12-10 -> 12-14 have only 49, 14, 37, 79 and 128 events, 2023-12-15 has no file, and 2023-12-17 has 32,015 (about half of a normal day). The 2023-10 and 2023-11 folders do not exist. These days must be flagged "no / partial data", not shown as healthy.
 - Other low non-weekend days (< 50% of the median): 2023-05-01, 06-28, 06-29, 07-05, 07-19, 09-28, 2024-01-01 (4,037 - 12,184 events): holidays or collection issues; to confirm during cleaning.
 - The last file is 2024-03-30; whether 03-31 exists cannot be determined from the files.
