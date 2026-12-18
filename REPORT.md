@@ -58,8 +58,34 @@ All numbers below come from `python -m src.eda` (full log: `docs/eda_output.txt`
 ### 2.2 Midnight / multi-day events and cross-file duplicates
 ### 2.3 GPS anomaly rules
 ### 2.4 H3 resolutions & aggregation choices
+`python -m src.aggregate` (about 30 s) reads `events.parquet` and writes the files the dashboard will use. Reconciliation checks run at the end of every run and all pass: hourly rows flagged as an event's start hour = 16,112,951 = non-duplicate events; hourly minutes 56,876,332.0 vs sum of durations 56,876,331.9 min; each cell table sums to the 16,005,748 located analysis events.
+
+**Analysis set.** Cell, daily, cell-day and segment tables use events that are not duplicates (884 excluded) and not repeated-coordinate hotspots (90,638 further events excluded): 16,022,313 events, of which 16,005,748 have a location (99.90%). Hotspot events stay in `hourly.parquet` with `flag_hotspot`, and each cell reports `n_hotspot_events`, so depot / stuck-GPS cells can be drawn as such instead of looking like network dead zones (10 r7 cells contain hotspots).
+
+**Resolutions.** Events are indexed at H3 r5 (avg edge ~8.5 km), r7 (~1.2 km) and r9 (~174 m); the three are one hierarchy. Occupied cells: 2,039 (r5), 25,295 (r7), 180,222 (r9). Cells absent from the tables have no data; they are not "no outage". Which resolution is shown at which zoom is a dashboard decision (section 3).
+
+**Hour splitting** (`hourly.parquet`, 17,058,882 rows, 1.0587 rows per event). An event occupies [start, start + TotalDuration); one row is written per clock hour it touches, with `minutes_in_hour` (so a 23:50 -> 00:20 event gives 10 min in the 23:00 hour and 20 min in the 00:00 hour of the next day, and a 765-hour event gives 766 rows). `is_start_hour` is true for exactly one row per event, so counting events uses that row and summing minutes uses all rows. Events with no duration or a 0 s duration become one 0-minute row. TotalDuration is used rather than end - start because the two agree for all but 5 rows, and 107 events have no end. Unit tests cover midnight crossing, an event ending exactly on the hour, zero/missing duration, a 49-hour event and the duplicate/hotspot filters.
+
+**Cell tables** (`cells_r5/r7/r9.parquet`; `h3` = hex string, `h3_int` = int64, `lat`/`lon` = cell centre): `event_count`, `outage_minutes` (total duration), `median_duration_s`, `p90_duration_s`, `distinct_active_days`, `first_seen`/`last_seen`, `share_<segment_class>` for the 5 classes, `anomaly_share` (any anomaly flag), `end_fallback_share` (events positioned by their end point because the start was missing), `n_hotspot_events` and `confidence`.
+
+**Confidence thresholds** (`CONF_HIGH` = 30 events and 10 distinct days; `CONF_MEDIUM` = 10 events and 3 distinct days; otherwise `sparse`). Distinct days are required because events of the same day in the same cell are probably the same vehicle passing (assumption; there is no vehicle id), so days are the closer proxy for independent observations. Result:
+
+| res | high | medium | sparse |
+|---|---|---|---|
+| r5 | 1,543 cells (75.7%), 100.0% of events | 231 (11.3%), 0.0% | 265 (13.0%), 0.0% |
+| r7 | 10,220 (40.4%), 99.2% | 4,809 (19.0%), 0.5% | 10,266 (40.6%), 0.2% |
+| r9 | 41,819 (23.2%), 94.8% | 29,041 (16.1%), 3.1% | 109,362 (60.7%), 2.1% |
+
+Median cell: r7 has 17 events over 11 days; r9 has 5 events over 5 days. At r9 most cells are sparse (60.7%) while 94.8% of events sit in high-confidence cells, so r9 must show confidence explicitly.
+
+**Other tables.** `cell_daily_r7.parquet` (1,166,308 rows): one row per (r7 cell, day with a file) that has events or spill-over outage minutes, with `n_events`, `outage_minutes` (hour-split, so attributed to the day the outage actually happened), `median_duration_s`, class counts and `share_of_day_events` (the cell's share of that day's located analysis events). It is sparse: a missing (cell, day) pair on a day with a file means no event, never "no data". `segments.parquet` (2,057,786 rows): start -> end coordinates, duration, displacement and speed of every `mobile_long` event (analysis set).
+
 ### 2.5 Missing days/months and fleet-activity normalization
-_TODO_
+- `coverage_calendar.parquet` has one row per day from 2023-03-01 to 2024-03-30 (396 days): 334 with a file, 62 without (all of October and November 2023, plus 2023-12-15).
+- `daily.parquet` has the same 396 rows. For the 62 days without a file every measure (`n_events`, `outage_minutes`, located counts, ...) is NaN, not 0 (checked: 62 NaN). Outage minutes from long events that started earlier are attributed to the days they cover when those days have a file.
+- `n_events_located` / `n_events_unlocated` / `located_share` (overall 99.90% located), `n_hotspot_events`, `n_duplicate_rows`, `n_anomalous_events`, `n_cells_r7` and `top_cell_share` (largest r7 cell's share of the day) are kept per day.
+- Normalization for comparing periods: `activity_index` = the day's events / median events of the same weekday over all days with a file (1.0 = typical). Its median is 1.000; 15 days fall below 0.5 (the 2023-12 collection holes and the other low days listed in section 1). `cell_daily_r7.share_of_day_events` expresses each cell relative to the day's own volume, so comparisons between days do not just follow fleet activity. Both are descriptive normalizations of volume; they do not recover the vehicle count.
+- Days with partial coverage (2023-12-10 to 12-14, 12-17) are included in these tables with their low counts; the dashboard has to mark them.
 
 ## 3. Graphical & UX choices
 ### 3.1 Encodings (frequency vs duration)

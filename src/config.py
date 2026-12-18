@@ -47,3 +47,14 @@ HOTSPOT_MIN_EVENTS = 1000                  # EDA: 11 stuck coordinates have 1,79
 HOTSPOT_MIN_DAYS = 30                      # seen on at least this many distinct days
 HOTSPOT_STUCK_M = 1.0                      # start/end closer than this = "start == end"
 HOTSPOT_MIN_STUCK_SHARE = 0.9              # share of its events with start == end
+
+# --- Aggregation (src/aggregate.py) ---------------------------------------------
+# Analysis set for cell/daily tables: duplicates and repeated-coordinate hotspots (stuck GPS / depots) are excluded;
+# they stay in hourly.parquet (flag_hotspot) and are counted separately as n_hotspot_events per cell.
+# Cell confidence: a cell is "high" if it has >= events AND >= distinct days, else "medium" likewise, else "sparse".
+# Distinct days matter more than events: events of one day are mostly one vehicle passing (not independent).
+CONF_HIGH = (30, 10)       # (min events, min distinct active days)
+CONF_MEDIUM = (10, 3)
+ANOMALY_ANY_FLAGS = ANOMALOUS_FLAGS + ("flag_value_ge_30",)   # "anomaly share" of a cell
+SEGMENT_CLASSES = ("stationary", "mobile_brief", "mobile_long", "anomalous", "unknown")
+CELL_DAILY_RES = 7                         # resolution of cell_daily_r7.parquet
