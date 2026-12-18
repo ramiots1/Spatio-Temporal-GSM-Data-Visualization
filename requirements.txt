@@ -9,3 +9,4 @@ lightgbm>=4.3
 numpy>=1.26
 jupyter
 matplotlib>=3.8
+pytest>=8

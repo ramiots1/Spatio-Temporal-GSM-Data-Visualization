@@ -19,3 +19,31 @@ WEEKEND_DAYS = (4, 5)                      # Mon=0 -> Fri=4, Sat=5 (Algerian wee
 FIG_DIR = ROOT / "docs" / "figures"
 ALGERIA_BBOX = (-8.7, 19.0, 12.0, 37.2)    # lon_min, lat_min, lon_max, lat_max (rough, for sanity checks)
 SIGNAL_ANOMALY_MIN = 30                    # EventValue >= 30 contradicts the "< 30%" trigger
+
+# --- Preprocessing (src/preprocess.py) ----------------------------------------
+EARTH_RADIUS_M = 6_371_008.8
+H3_RESOLUTIONS = (5, 7, 9)                 # ~8.5 km / ~1.2 km / ~174 m edge length
+DATE_FORMAT = "%d/%m/%Y %H:%M:%S"          # confirmed DD/MM/YYYY by EDA (day field > 12 in 9.9M rows, month never)
+
+# duration classes (seconds): <1min, 1-5min, 5-30min, 30min-2h, >2h
+DURATION_CLASS_EDGES_S = (60, 300, 1800, 7200)
+DURATION_CLASS_LABELS = ("<1min", "1-5min", "5-30min", "30min-2h", ">2h")
+
+# segment classes
+STATIONARY_MAX_M = 250                     # displacement below this = did not move
+MOBILE_BRIEF_MAX_S = 300                   # moving and shorter than this = brief mobile drop
+
+# anomaly rules
+DURATION_MISMATCH_S = 60                   # |TotalDuration - (end - start)| above this is flagged
+MAX_SPEED_KMH = 200                        # implied speed above this is flagged
+MIN_DURATION_FOR_SPEED_S = 1               # duration floor when computing speed (avoids /0)
+# a flagged event with any of these gets segment_class = "anomalous"
+ANOMALOUS_FLAGS = ("flag_zero_coords", "flag_outside_bbox", "flag_swapped_latlon",
+                   "flag_duration_mismatch", "flag_end_before_start", "flag_speed_gt_max")
+
+# repeated-coordinate hotspot (depot / stuck GPS): an exact coordinate that is both very frequent and "stuck"
+COORD_KEY_DECIMALS = 5                     # coordinates are compared rounded to this many decimals (~1 m)
+HOTSPOT_MIN_EVENTS = 1000                  # EDA: 11 stuck coordinates have 1,796-12,121 events, next one has 438
+HOTSPOT_MIN_DAYS = 30                      # seen on at least this many distinct days
+HOTSPOT_STUCK_M = 1.0                      # start/end closer than this = "start == end"
+HOTSPOT_MIN_STUCK_SHARE = 0.9              # share of its events with start == end
