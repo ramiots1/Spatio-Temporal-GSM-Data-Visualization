@@ -3,7 +3,55 @@
 > Every claim here must be backed by computed output from the pipeline.
 
 ## 1. Exploration & hypotheses
-_TODO_
+
+All numbers below come from `python -m src.eda` (full log: `docs/eda_output.txt`, figures: `docs/figures/`).
+
+**Volume and nulls**
+- 16,113,835 event rows in 334 daily files (2023-03-01 -> 2024-03-30). Every row has the description "Signal GSM < 30%".
+- `StartLongLat` is null in 21.12% of rows (3,403,186); `EndLongLat` in only 0.10% (16,862). Both null: 16,557 rows; start present but end null: 305.
+- 106 rows have no end date/time, and 107 have no `TotalDuration` and no `EventValue`: events that never closed.
+- `EventType` exists in only 2 files (0.79% of rows), so it is not usable.
+
+**Dates and midnight**
+- Dates are DD/MM/YYYY: the first field exceeds 12 in 9,867,511 rows, the second never does; 0 start dates fail to parse.
+- The start date equals the file date for 100% of rows. A file therefore contains the events that *start* that day. Consequently an event can never be repeated in the next file.
+- 2,500 events cross midnight (end date after start date). 44 span 2 or more midnights; the maximum is 32 days.
+- Exact-duplicate events (same start, end, both coordinates, duration, value): 675 groups / 884 surplus rows (0.005%), all inside a single file, none across files.
+- Events sharing only (start, end) timestamps are common (157,049 groups, 162,231 surplus rows): different vehicles do coincide, so timestamps alone must not be used to deduplicate.
+
+**Durations**
+- `TotalDuration` always matches HH:MM:SS (0 unparseable) and equals end - start exactly in 16,113,725 rows. 3 rows have end before start (e.g. 08/03/2023 16:19:54 -> 16:15:50, duration 00:04:04): data errors.
+- Quantiles (s): p5 21, median 110, p75 254, p95 727, p99 1,410, p99.9 2,826; mean 212. Max 2,757,028 s (~31.9 days).
+- 4,075 events last 0 s; 6,551 last >= 1 h; 51 last >= 24 h. Those 51 are not continuous outages: 54.9% have no start coordinate and none has start == end, and the longest ones sit at the same spot (0.2327 , 29.2568) -> these look like a vehicle parked in a dead area for weeks.
+
+**Coordinates**
+- Longitude-first confirmed: 0 rows parse only when swapped; 12,710,642 start and 16,096,966 end coordinates are valid lon,lat. 0 unparseable.
+- Robust extent (p0.1 - p99.9): lon -8.15 -> 9.58, lat 21.33 -> 37.01. Absolute extremes are far outside Algeria (start lon -32.31 -> 143.02, lat -26.31 -> 44.83). Outside a rough Algeria box: 10 start and 8 end coordinates (no (0,0) pair).
+- Start missing is **not random**: 6.3% for events < 1 min, 25.7% for 1-5 min, 31.8% for 5-30 min, 38.0% for 0.5-2 h, 54.1% for >= 2 h. It is stable across months (20.4-22.5%) except December 2023 (17.1%).
+- Hypothesis: the start position is missing when the GPS had no fix at the moment the signal dropped, which happens more for events that begin in the worst places (and last longest). Dropping rows without a start would therefore bias against long outages.
+- 3.63% of rows with a start coordinate have start == end (461,753).
+
+**Repeated coordinates**
+- 7,749,308 distinct start strings, yet the top 100 cover only 0.54% of rows: coordinates are almost all unique.
+- 11 coordinates stand out with 1,796-12,121 occurrences each and start == end in 98-100% of cases, seen on 54-305 different days. Median durations are 47-171 s. The Algiers point (3.26144 , 36.79319) is only the 7th (5,923 starts / 7,762 ends, 136 days), not the dominant one. These look like fixed places where the GPS is stuck or where vehicles park/stop (depots, terminals); they will inflate hexagon counts.
+- A second group is not exact repeats but jitter around one spot (e.g. 3.18092 , 36.74208 and variants, 200-440 each, start != end): stationary vehicles, which is why aggregation by hexagon rather than exact coordinate is needed.
+
+**Time patterns and fleet activity**
+- Mean events per file: Mon 61,220, Tue 63,746, Wed 60,665, Thu 60,814, **Fri 8,145**, **Sat 22,596**, Sun 61,942. Fri+Sat average 15,445 vs 61,670 on other days (ratio 0.25; Friday 0.13, Saturday 0.37). The Fri/Sat dip is the dominant signal and is fleet activity, not network quality.
+- Daily events range 14 -> 76,364 (median 60,395).
+- Hour profile (start hour, share of day): on non-weekend days 10-11h peaks at ~11.4% each and 8-15h holds ~70%; on Fri/Sat the profile is flatter, with more evening events (17-21h: 5.4% / 4.8% / 3.8% / 3.1% / 2.4% vs 3.4% / 2.2% / 1.5% / 1.1% / 0.8%) and a higher night share.
+- **Data holes inside present months**: 2023-12-10 -> 12-14 have only 49, 14, 37, 79 and 128 events, 2023-12-15 has no file, and 2023-12-17 has 32,015 (about half of a normal day). The 2023-10 and 2023-11 folders do not exist. These days must be flagged "no / partial data", not shown as healthy.
+- Other low non-weekend days (< 50% of the median): 2023-05-01, 06-28, 06-29, 07-05, 07-19, 09-28, 2024-01-01 (4,037 - 12,184 events): holidays or collection issues; to confirm during cleaning.
+- The last file is 2024-03-30; whether 03-31 exists cannot be determined from the files.
+
+**EventValue**
+- Range 0 -> 29, mean 26.4; 0 rows >= 30 (no contradiction of the trigger), 107 nulls, 11,508 zeros. The distribution is piled against the threshold (29: 5.1M rows, 28: 3.3M, 27: 2.3M), i.e. it mostly records the value at the moment of the drop, not the depth of the outage. It stays out of the core views, as planned.
+
+**Hypotheses to test next**
+1. Event counts per hexagon must be normalized by fleet activity (events per active day, or per vehicle-pass proxy), otherwise the map mostly shows where the fleet drives.
+2. Stationary/stuck coordinates (start == end, repeated across many days) behave differently from moving drops and should be separated.
+3. Long durations (>= 1 h, and especially >= 24 h) are mostly stationary or parked vehicles, not network outages.
+4. Missing start coordinates are informative (more frequent for long events), so imputing from the end point and flagging them is better than dropping them.
 
 ## 2. Data process & pipeline
 ### 2.1 Parsing & cleaning (delimiter, encoding, decimals, dates)
