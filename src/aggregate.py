@@ -6,6 +6,8 @@ Reads events.parquet + coverage_calendar.parquet, writes to data/processed/:
   daily.parquet         per calendar day (days without a file are NaN, never 0)
   cell_daily_r7.parquet per (r7 cell, day): counts, outage minutes, share of the day's located events
   segments.parquet      start->end lines of mobile_long events
+  timeline_hourly.parquet  per clock hour of every day WITH a file: events, outage minutes, unlocated, anomalous
+  cell_hour_r7.parquet  per (r7 cell, hour): events starting then + their total duration (map under time filters)
 Analysis set (cells/daily/cell_daily/segments): NOT flag_duplicate AND NOT flag_hotspot (see config).
 """
 from __future__ import annotations
@@ -176,15 +178,55 @@ def build_segments(con, events, out) -> None:
           ORDER BY event_id) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
 
 
+# --------------------------------------------------------------------------- 6. timeline + cell x hour (linked views)
+def build_timeline_hourly(con, hourly, calendar, out) -> None:
+    """One row per clock hour of every day that has a file (24 rows/day, zero-event hours included as 0), so the
+    dashboard can tell "no events in this hour" (a row with 0) from "no data" (no row: the day has no file).
+    n_events counts events by their START hour; outage_minutes is the time actually spent below 30% in that hour."""
+    con.execute(f"""
+    COPY (
+      WITH cal AS (SELECT CAST(date AS DATE) AS d FROM read_parquet('{Path(calendar).as_posix()}') WHERE has_file),
+      grid AS (SELECT d + h * INTERVAL 1 HOUR AS hour_start FROM cal, range(0, 24) t(h)),
+      agg AS (
+        SELECT hour_start,
+               count(*) FILTER (WHERE is_start_hour) AS n_events,
+               count(*) FILTER (WHERE is_start_hour AND h3_r7 IS NULL) AS n_unlocated,
+               count(*) FILTER (WHERE is_start_hour AND segment_class = 'anomalous') AS n_anomalous,
+               sum(minutes_in_hour) AS outage_minutes
+        FROM {pq(hourly)} WHERE NOT flag_hotspot GROUP BY 1)
+      SELECT g.hour_start,
+             coalesce(n_events, 0) AS n_events, coalesce(n_unlocated, 0) AS n_unlocated,
+             coalesce(n_anomalous, 0) AS n_anomalous, coalesce(outage_minutes, 0) AS outage_minutes
+      FROM grid g LEFT JOIN agg a ON a.hour_start = g.hour_start ORDER BY g.hour_start
+    ) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
+
+
+def build_cell_hour(con, events, calendar, out) -> None:
+    """(r7 cell, hour) -> events that START in that hour and the sum of their durations. hour_idx = whole hours since
+    the first calendar day (int32), so a time window is a contiguous slice of the sorted table."""
+    res = C.CELL_DAILY_RES
+    con.execute(f"""
+    COPY (
+      SELECT h3_r{res} AS h3_int,
+             CAST(date_diff('hour', (SELECT CAST(min(date) AS TIMESTAMP) FROM read_parquet('{Path(calendar).as_posix()}')),
+                            date_trunc('hour', start_dt)) AS INTEGER) AS hour_idx,
+             CAST(count(*) AS INTEGER) AS n_events, CAST(sum(coalesce(duration_s, 0)) AS INTEGER) AS dur_s
+      FROM {pq(events)}
+      WHERE NOT flag_duplicate AND NOT flag_hotspot AND h3_r{res} IS NOT NULL AND start_dt IS NOT NULL
+      GROUP BY 1, 2 ORDER BY 2, 1
+    ) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
+
+
 # --------------------------------------------------------------------------- summary
 def summarize(con, events, cells: dict, daily: pd.DataFrame) -> None:
     q = lambda s: con.execute(s).df()
     n_nd = q(f"SELECT count(*) n FROM {pq(events)} WHERE NOT flag_duplicate").n[0]
     n_an = q(f"SELECT count(*) n FROM {pq(events)} WHERE NOT flag_duplicate AND NOT flag_hotspot").n[0]
     n_loc = q(f"SELECT count(*) n FROM {pq(events)} WHERE NOT flag_duplicate AND NOT flag_hotspot AND loc_source<>'none'").n[0]
+    df7 = cells[C.CELL_DAILY_RES]
     print(f"\n{'=' * 78}\nSUMMARY\n{'=' * 78}")
     print(f"non-duplicate events: {n_nd:,} | analysis set (also minus hotspots): {n_an:,} | located: {n_loc:,}")
-    for f in ["hourly", "cells_r5", "cells_r7", "cells_r9", "daily", "cell_daily_r7", "segments"]:
+    for f in ["hourly", "cells_r5", "cells_r7", "cells_r9", "daily", "cell_daily_r7", "segments", "timeline_hourly", "cell_hour_r7"]:
         p = P / f"{f}.parquet"
         rows = q(f"SELECT count(*) n FROM {pq(p)}").n[0]
         print(f"  {f + '.parquet':24s} {rows:>12,} rows  {p.stat().st_size / 1e6:8.1f} MB")
@@ -201,6 +243,14 @@ def summarize(con, events, cells: dict, daily: pd.DataFrame) -> None:
           f"days without file {int((~daily.has_file).sum())} -> n_events NaN: {int(daily.n_events[~daily.has_file].isna().sum())}")
     cd = q(f"SELECT sum(n_events) n, count(DISTINCT h3) cells FROM {pq(P/'cell_daily_r7.parquet')}").iloc[0]
     print(f"  cell_daily_r7: sum(n_events) = {int(cd.n):,} vs {n_loc:,} ({'OK' if int(cd.n)==n_loc else 'MISMATCH'}), {int(cd.cells):,} cells")
+    th = q(f"SELECT sum(n_events) n, sum(n_unlocated) u, sum(n_anomalous) a, sum(outage_minutes) m, count(*) rows FROM {pq(P/'timeline_hourly.parquet')}").iloc[0]
+    print(f"  timeline_hourly: sum(n_events) = {int(th.n):,} vs {n_an:,} ({'OK' if int(th.n)==n_an else 'MISMATCH'}); "
+          f"unlocated {int(th.u):,} vs {n_an - n_loc:,} ({'OK' if int(th.u)==n_an - n_loc else 'MISMATCH'}); "
+          f"rows {int(th.rows):,} = 24 x {int(daily.has_file.sum())} days ({'OK' if int(th.rows)==24*int(daily.has_file.sum()) else 'MISMATCH'}); "
+          f"outage minutes vs daily: {th.m:,.1f} vs {daily.outage_minutes.sum():,.1f}")
+    ch = q(f"SELECT sum(n_events) n, sum(dur_s)/60.0 m, count(*) rows FROM {pq(P/'cell_hour_r7.parquet')}").iloc[0]
+    print(f"  cell_hour_r7: sum(n_events) = {int(ch.n):,} vs located-by-r7 {int(df7.event_count.sum()):,} ({'OK' if int(ch.n)==int(df7.event_count.sum()) else 'MISMATCH'}); "
+          f"duration {ch.m:,.1f} min vs cells_r7 {df7.outage_minutes.sum():,.1f}; {int(ch.rows):,} rows")
     print("\nCell confidence (share of cells | share of events):")
     for r, df in cells.items():
         g = df.groupby("confidence").agg(cells=("h3", "size"), events=("event_count", "sum"))
@@ -232,6 +282,8 @@ def main() -> None:
     daily = build_daily(con, ev, P / "hourly.parquet", cal, P / "daily.parquet"); lap("daily.parquet")
     build_cell_daily(con, ev, P / "hourly.parquet", cal, P / "cell_daily_r7.parquet"); lap("cell_daily_r7.parquet")
     build_segments(con, ev, P / "segments.parquet"); lap("segments.parquet")
+    build_timeline_hourly(con, P / "hourly.parquet", cal, P / "timeline_hourly.parquet"); lap("timeline_hourly.parquet")
+    build_cell_hour(con, ev, cal, P / "cell_hour_r7.parquet"); lap("cell_hour_r7.parquet")
     summarize(con, ev, cells, daily)
     import shutil; shutil.rmtree(P / "_duck_tmp", ignore_errors=True)
 

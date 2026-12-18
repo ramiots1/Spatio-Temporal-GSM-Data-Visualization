@@ -22,6 +22,8 @@ def tertile_breaks(values) -> tuple[float, float]:
     """Tertile cut points of log10(values) (finite, > 0 only). Returned back on the raw scale."""
     v = np.asarray(values, dtype="float64")
     v = v[np.isfinite(v) & (v > 0)]
+    if v.size == 0:
+        return 1.0, 1.0
     lo, hi = np.quantile(np.log10(v), [1 / 3, 2 / 3])
     return 10 ** lo, 10 ** hi
 
@@ -131,3 +133,35 @@ def neighbour_pairs():
     for x in range(3):
         ends.append(((0, x), (2, x)))
     return nb, ends
+
+
+# ------------------------------------------------------------------ diverging scale (period comparison)
+# Purple <-> green (survives red-green colour blindness), 7 classes, lightness strictly rising to a light-grey middle.
+# Found by search (min neighbour DeltaE x100 = 12.2 over normal/protan/deutan/tritan; the ColorBrewer PRGn steps
+# had 2.3 between the pale classes) and kept >= 6 away from the light basemap. class 0 = share fell most in B.
+DIVERGING = ["#762a83", "#a36eb0", "#c09acd", "#dbdbdb", "#8cc292", "#549d65", "#1b7837"]
+SEQUENTIAL = [[0, "#eef3fc"], [0.5, "#7ca2f6"], [1, "#1b3a8f"]]        # one hue, light -> dark (counts, durations)
+
+
+def log2_share_ratio(n_a, n_b, tot_a, tot_b, pseudo: float = C.CMP_PSEUDO_EVENTS) -> np.ndarray:
+    """log2 of (share of period B's events) / (share of period A's events) per cell, pseudo-counted."""
+    a = (np.asarray(n_a, dtype="float64") + pseudo) / max(float(tot_a), 1.0)
+    b = (np.asarray(n_b, dtype="float64") + pseudo) / max(float(tot_b), 1.0)
+    return np.log2(b / a)
+
+
+def diverging_class(log2r, breaks=C.CMP_LOG2_BREAKS) -> np.ndarray:
+    return np.digitize(np.asarray(log2r, dtype="float64"), breaks, right=True)
+
+
+def diverging_colorscale() -> list:
+    n = len(DIVERGING)
+    scale = []
+    for k, c in enumerate(DIVERGING):
+        scale += [[k / n, c], [(k + 1) / n, c]]
+    return scale
+
+
+def fmt_ratio(log2r: float) -> str:
+    r = 2 ** log2r
+    return f"x{r:.2f}" if r >= 1 else f"x1/{1 / r:.2f}"

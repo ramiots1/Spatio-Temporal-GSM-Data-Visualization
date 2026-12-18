@@ -95,12 +95,15 @@ needs_data = pytest.mark.skipif(not (C.PROCESSED_DIR / "cells_r5.parquet").exist
 @needs_data
 def test_callback_returns_figure_legend_and_caps_cells():
     from dashboard import app as A
-    fig, legend, status, key = A.update("auto", None, None)
+    sel = {"rng": None, "hw": None, "n": 0}
+    args = ("explore", None, None, None, None)
+    fig, legend, status, key = A.update("auto", None, sel, *args, None)
     assert "r5" in status and fig["data"] and key.startswith("5:")
-    assert A.update("auto", None, key)[0] is A.no_update            # same view -> nothing re-sent
-    fig, res, n, note = A.make_figure(9, (-9, 18, 12, 38))          # whole country at r9 -> must fall back
+    assert A.update("auto", None, sel, *args, key)[0] is A.no_update   # same view -> nothing re-sent
+    ALL = ("all",)
+    fig, res, n, note, *_ = A.make_figure(9, (-9, 18, 12, 38), ALL)    # whole country at r9 -> must fall back
     assert res < 9 and n <= C.DASH_MAX_CELLS and "zoom in" in note
-    fig, res, n, note = A.make_figure(9, (2.9, 36.6, 3.3, 36.9))    # Algiers -> r9 is drawn
+    fig, res, n, note, *_ = A.make_figure(9, (2.9, 36.6, 3.3, 36.9), ALL)   # Algiers -> r9 is drawn
     assert res == 9 and 0 < n <= C.DASH_MAX_CELLS
     confs = [t["name"] for t in fig["data"] if t["type"] == "choroplethmap"]
     assert confs == [c for c in ("sparse", "medium", "high") if c in confs]   # faintest drawn first

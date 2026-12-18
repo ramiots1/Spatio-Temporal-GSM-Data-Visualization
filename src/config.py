@@ -67,3 +67,16 @@ DASH_MAX_CELLS = 30_000                    # never draw more hexagons than this;
 DASH_VIEW_PADDING = 0.15                   # fraction added around the visible bounds when filtering cells
 DASH_OPACITY = {"high": 0.88, "medium": 0.55, "sparse": 0.22}   # sparse cells are faded
 DASH_PORT = 8050
+
+# --- Linked views / period comparison (dashboard/query.py, dashboard/charts.py) -------------------
+TIMELINE_HOURLY_MAX_HOURS = 72             # a selected range of <= 3 days switches the timeline to hourly bars
+GAP_LABEL_MIN_DAYS = 5                     # a run of missing days at least this long gets a "no data" label
+# Cell confidence inside a SELECTED window: the day threshold cannot exceed what the window can offer, so it is
+# capped at this fraction of the window's days that have data (events threshold unchanged): (high, medium)
+WINDOW_CONF_DAYS_FRAC = (0.30, 0.10)
+# Period comparison: each cell's SHARE of its period's located events, B vs A, as log2(shareB / shareA)
+CMP_PSEUDO_EVENTS = 5                      # events added to each side before the ratio: tames tiny counts
+CMP_MIN_EVENTS = 30                        # cells with fewer events (A + B) are not coloured: too little evidence
+CMP_LOG2_BREAKS = (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0)   # 7 classes: <= -2 ... > 2 (x4, x2, x1.4 ...)
+CMP_DEFAULT_A = ("2023-03-01", "2023-03-30")          # March 2023 vs March 2024: same season, 30 days with data each
+CMP_DEFAULT_B = ("2024-03-01", "2024-03-30")
