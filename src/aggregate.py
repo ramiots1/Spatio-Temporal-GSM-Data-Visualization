@@ -192,29 +192,58 @@ def build_timeline_hourly(con, hourly, calendar, out) -> None:
                count(*) FILTER (WHERE is_start_hour) AS n_events,
                count(*) FILTER (WHERE is_start_hour AND h3_r7 IS NULL) AS n_unlocated,
                count(*) FILTER (WHERE is_start_hour AND segment_class = 'anomalous') AS n_anomalous,
+               count(*) FILTER (WHERE is_start_hour AND segment_class = 'stationary') AS n_stationary,
+               count(*) FILTER (WHERE is_start_hour AND segment_class = 'mobile_brief') AS n_mobile_brief,
+               count(*) FILTER (WHERE is_start_hour AND segment_class = 'mobile_long') AS n_mobile_long,
+               count(*) FILTER (WHERE is_start_hour AND segment_class = 'unknown') AS n_unknown,
                sum(minutes_in_hour) AS outage_minutes
         FROM {pq(hourly)} WHERE NOT flag_hotspot GROUP BY 1)
       SELECT g.hour_start,
              coalesce(n_events, 0) AS n_events, coalesce(n_unlocated, 0) AS n_unlocated,
-             coalesce(n_anomalous, 0) AS n_anomalous, coalesce(outage_minutes, 0) AS outage_minutes
+             coalesce(n_anomalous, 0) AS n_anomalous, coalesce(n_stationary, 0) AS n_stationary,
+             coalesce(n_mobile_brief, 0) AS n_mobile_brief, coalesce(n_mobile_long, 0) AS n_mobile_long,
+             coalesce(n_unknown, 0) AS n_unknown, coalesce(outage_minutes, 0) AS outage_minutes
       FROM grid g LEFT JOIN agg a ON a.hour_start = g.hour_start ORDER BY g.hour_start
     ) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
 
 
 def build_cell_hour(con, events, calendar, out) -> None:
-    """(r7 cell, hour) -> events that START in that hour and the sum of their durations. hour_idx = whole hours since
+    """(r7 cell, hour, class) -> events that START in that hour and the sum of their durations; cls = segment_class
+    index * 6 + duration_class index (6 = no duration), so the dashboard filters by class without the event table. hour_idx = whole hours since
     the first calendar day (int32), so a time window is a contiguous slice of the sorted table."""
     res = C.CELL_DAILY_RES
+    seg = " ".join(f"WHEN '{c}' THEN {i}" for i, c in enumerate(C.SEGMENT_CLASSES))
+    dur = " ".join(f"WHEN '{c}' THEN {i}" for i, c in enumerate(C.DURATION_CLASS_LABELS))
+    nd = len(C.DURATION_CLASSES_ALL)
     con.execute(f"""
     COPY (
       SELECT h3_r{res} AS h3_int,
              CAST(date_diff('hour', (SELECT CAST(min(date) AS TIMESTAMP) FROM read_parquet('{Path(calendar).as_posix()}')),
                             date_trunc('hour', start_dt)) AS INTEGER) AS hour_idx,
+             CAST((CASE segment_class {seg} END) * {nd} + coalesce(CASE duration_class {dur} END, {nd - 1}) AS UTINYINT) AS cls,
              CAST(count(*) AS INTEGER) AS n_events, CAST(sum(coalesce(duration_s, 0)) AS INTEGER) AS dur_s
       FROM {pq(events)}
       WHERE NOT flag_duplicate AND NOT flag_hotspot AND h3_r{res} IS NOT NULL AND start_dt IS NOT NULL
-      GROUP BY 1, 2 ORDER BY 2, 1
+      GROUP BY 1, 2, 3 ORDER BY 2, 1, 3
     ) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
+
+
+def build_anomalies(con, events, calendar, out) -> None:
+    """Located events of segment_class 'anomalous' (the map layer): where the position is, and WHICH rule flagged them.
+    `flag` = first rule in ANOMALY_POINT_FLAGS priority order that fired; `n_flags` = how many fired."""
+    fl = C.ANOMALY_POINT_FLAGS
+    case = " ".join(f"WHEN {f} THEN '{f[5:]}'" for f in fl)
+    nf = " + ".join(f"CAST({f} AS INTEGER)" for f in fl)
+    con.execute(f"""
+    COPY (
+      SELECT event_id, start_dt,
+             CAST(date_diff('hour', (SELECT CAST(min(date) AS TIMESTAMP) FROM read_parquet('{Path(calendar).as_posix()}')),
+                            date_trunc('hour', start_dt)) AS INTEGER) AS hour_idx,
+             loc_lon AS lon, loc_lat AS lat, CASE {case} END AS flag, {nf} AS n_flags,
+             duration_s, displacement_m, implied_speed_kmh
+      FROM {pq(events)}
+      WHERE segment_class = 'anomalous' AND NOT flag_duplicate AND NOT flag_hotspot AND loc_source <> 'none'
+      ORDER BY event_id) TO '{Path(out).as_posix()}' (FORMAT parquet, COMPRESSION zstd)""")
 
 
 # --------------------------------------------------------------------------- summary
@@ -226,7 +255,7 @@ def summarize(con, events, cells: dict, daily: pd.DataFrame) -> None:
     df7 = cells[C.CELL_DAILY_RES]
     print(f"\n{'=' * 78}\nSUMMARY\n{'=' * 78}")
     print(f"non-duplicate events: {n_nd:,} | analysis set (also minus hotspots): {n_an:,} | located: {n_loc:,}")
-    for f in ["hourly", "cells_r5", "cells_r7", "cells_r9", "daily", "cell_daily_r7", "segments", "timeline_hourly", "cell_hour_r7"]:
+    for f in ["hourly", "cells_r5", "cells_r7", "cells_r9", "daily", "cell_daily_r7", "segments", "timeline_hourly", "cell_hour_r7", "anomalies"]:
         p = P / f"{f}.parquet"
         rows = q(f"SELECT count(*) n FROM {pq(p)}").n[0]
         print(f"  {f + '.parquet':24s} {rows:>12,} rows  {p.stat().st_size / 1e6:8.1f} MB")
@@ -248,6 +277,10 @@ def summarize(con, events, cells: dict, daily: pd.DataFrame) -> None:
           f"unlocated {int(th.u):,} vs {n_an - n_loc:,} ({'OK' if int(th.u)==n_an - n_loc else 'MISMATCH'}); "
           f"rows {int(th.rows):,} = 24 x {int(daily.has_file.sum())} days ({'OK' if int(th.rows)==24*int(daily.has_file.sum()) else 'MISMATCH'}); "
           f"outage minutes vs daily: {th.m:,.1f} vs {daily.outage_minutes.sum():,.1f}")
+    tc = q(f"SELECT sum(n_stationary + n_mobile_brief + n_mobile_long + n_unknown + n_anomalous) n FROM {pq(P/'timeline_hourly.parquet')}").iloc[0]
+    print(f"  timeline_hourly: class counts sum to {int(tc.n):,} ({'OK' if int(tc.n)==n_an else 'MISMATCH'})")
+    an = q(f"SELECT count(*) n, count(DISTINCT flag) f FROM {pq(P/'anomalies.parquet')}").iloc[0]
+    print(f"  anomalies: {int(an.n):,} located anomalous events, {int(an.f)} distinct primary flags")
     ch = q(f"SELECT sum(n_events) n, sum(dur_s)/60.0 m, count(*) rows FROM {pq(P/'cell_hour_r7.parquet')}").iloc[0]
     print(f"  cell_hour_r7: sum(n_events) = {int(ch.n):,} vs located-by-r7 {int(df7.event_count.sum()):,} ({'OK' if int(ch.n)==int(df7.event_count.sum()) else 'MISMATCH'}); "
           f"duration {ch.m:,.1f} min vs cells_r7 {df7.outage_minutes.sum():,.1f}; {int(ch.rows):,} rows")
@@ -284,6 +317,7 @@ def main() -> None:
     build_segments(con, ev, P / "segments.parquet"); lap("segments.parquet")
     build_timeline_hourly(con, P / "hourly.parquet", cal, P / "timeline_hourly.parquet"); lap("timeline_hourly.parquet")
     build_cell_hour(con, ev, cal, P / "cell_hour_r7.parquet"); lap("cell_hour_r7.parquet")
+    build_anomalies(con, ev, cal, P / "anomalies.parquet"); lap("anomalies.parquet")
     summarize(con, ev, cells, daily)
     import shutil; shutil.rmtree(P / "_duck_tmp", ignore_errors=True)
 

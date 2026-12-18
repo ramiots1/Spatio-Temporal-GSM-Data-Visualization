@@ -80,3 +80,13 @@ CMP_MIN_EVENTS = 30                        # cells with fewer events (A + B) are
 CMP_LOG2_BREAKS = (-2.0, -1.0, -0.5, 0.5, 1.0, 2.0)   # 7 classes: <= -2 ... > 2 (x4, x2, x1.4 ...)
 CMP_DEFAULT_A = ("2023-03-01", "2023-03-30")          # March 2023 vs March 2024: same season, 30 days with data each
 CMP_DEFAULT_B = ("2024-03-01", "2024-03-30")
+
+# --- Layers, filters, inspector (dashboard) -------------------------------------------------------
+DURATION_CLASSES_ALL = DURATION_CLASS_LABELS + ("no duration",)       # 107 events have no TotalDuration
+N_CLASS_CODES = len(SEGMENT_CLASSES) * len(DURATION_CLASSES_ALL)      # cell_hour_r7.cls = segment index * 6 + duration index
+ANOMALY_POINT_FLAGS = ANOMALOUS_FLAGS                                 # priority order = which flag colours a point
+MAX_SEGMENT_LINES = 4000                   # mobile_long lines drawn at once (random but fixed sample of those in view)
+SEGMENT_BIN_EDGES_S = (600, 1200, 1800, 3600)   # line colour classes: 5-10 / 10-20 / 20-30 / 30-60 min / > 1 h
+MAX_ANOMALY_POINTS = 6000                  # anomaly points drawn at once (fixed sample of those in view)
+INSPECTOR_PAGE_SIZE = 12
+HIST_BINS_PER_DECADE = 4                   # inspector duration histogram: log10 bins

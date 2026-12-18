@@ -165,3 +165,17 @@ def diverging_colorscale() -> list:
 def fmt_ratio(log2r: float) -> str:
     r = 2 ** log2r
     return f"x{r:.2f}" if r >= 1 else f"x1/{1 / r:.2f}"
+
+
+# ------------------------------------------------------------------ categorical colours (checked in tests with delta_e)
+# Okabe-Ito based; minimum pairwise DeltaE x100 over normal/protan/deutan/tritan is 8.6 for SEG_COLORS, 9.6 for FLAG_COLORS.
+SEG_COLORS = {"stationary": "#009e73", "mobile_brief": "#e69f00", "mobile_long": "#0072b2", "unknown": "#a3acb9", "anomalous": "#d55e00"}
+FLAG_COLORS = {"speed_gt_max": "#d55e00", "outside_bbox": "#0072b2", "duration_mismatch": "#cc79a7", "zero_coords": "#000000",
+               "end_before_start": "#56b4e9", "swapped_latlon": "#f0e442"}
+LINE_RAMP = ["#9ca3af", "#6b7280", "#4b5563", "#1f2937", "#000000"]      # mobile_long lines by duration bin: neutral grey -> black
+# (a neutral ramp on purpose: blue/orange already mean short/long duration on the hexagons, orange is the anomaly colour)
+
+
+def segment_bin_labels() -> list[str]:
+    e = C.SEGMENT_BIN_EDGES_S
+    return [f"5-{e[0] // 60} min"] + [f"{e[i] // 60}-{e[i + 1] // 60} min" for i in range(len(e) - 1)] + [f"> {e[-1] // 60} min"]

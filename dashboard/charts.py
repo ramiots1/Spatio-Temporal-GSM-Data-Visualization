@@ -352,3 +352,54 @@ def heatmap(cube: Cube, rng, hw, cmp, mode: str, uirev) -> dict:
            "annotations": [{"xref": "paper", "yref": "paper", "x": 0, "y": 1.02, "yanchor": "bottom", "xanchor": "left", "showarrow": False,
                             "text": f"<b>{title}</b>", "font": {"size": 12}}]}
     return {"data": traces, "layout": lay}
+
+
+# ----------------------------------------------------------------------------- stationary vs mobile over time
+CLASS_LABELS = {"stationary": "stationary (< 250 m)", "mobile_brief": "mobile, < 5 min", "mobile_long": "mobile, >= 5 min",
+                "unknown": "unknown (one coordinate)", "anomalous": "anomalous"}
+CC_MODES = {"count": "events", "share": "share of events (100%)"}
+
+
+def class_chart(cube: Cube, rng, hw, cmp, mode: str, uirev) -> dict:
+    """Events by segment class over the selected range (daily, or hourly for <= 72 h). Stacked counts, or 100%-stacked
+    shares: the share view removes fleet volume, so a rise in 'stationary' is a change in what the events are, not in how
+    many vehicles were out. No-data days are hatched."""
+    from dashboard.query import CLASS_SERIES
+    h0, h1 = cube.clip(rng)
+    hourly = (h1 - h0) <= C.TIMELINE_HOURLY_MAX_HOURS
+    if hourly:
+        ser = cube.class_hourly(h0, h1, hw)
+        has = cube.has[h0:h1]
+        ts = [cube.ts(h) for h in range(h0, h1)]
+        x = [_fmt(t + pd.Timedelta(minutes=30)) for t in ts]
+        labels = [t.strftime("%a %d %b, %H:00") for t in ts]
+        width, xr, gap_min = 3_600_000, [_fmt(cube.ts(h0)), _fmt(cube.ts(h1))], 6
+    else:
+        d0, d1 = h0 // 24, (h1 - 1) // 24 + 1
+        ser = {k: v[d0:d1] for k, v in cube.class_daily(hw).items()}
+        has = cube.day_has[d0:d1]
+        x, labels, _ = _day_geometry(cube, d0, d1)
+        width, xr, gap_min = 86_400_000, [_fmt(cube.ts(d0 * 24)), _fmt(cube.ts(d1 * 24))], C.GAP_LABEL_MIN_DAYS
+    tot = sum(ser.values())
+    traces = []
+    for k in CLASS_SERIES:
+        v = np.where(has, ser[k], np.nan)
+        share = np.divide(v, tot, out=np.full_like(v, np.nan), where=tot > 0)
+        traces.append({"type": "bar", "x": x, "y": [None if not np.isfinite(a) else float(a) for a in v], "name": CLASS_LABELS[k], "width": width * 0.88,
+                       "marker": {"color": viz.SEG_COLORS[k]},
+                       "hovertext": [f"<b>{l}</b><br>{CLASS_LABELS[k]}: {a:,.0f} events ({b:.1%})" if np.isfinite(a) and np.isfinite(b) else ""
+                                     for l, a, b in zip(labels, v, share)], "hoverinfo": "text"})
+    miss = np.where(~has)[0]
+    top = float(np.nanmax(tot[has])) if has.any() and np.isfinite(tot[has]).any() else 1.0
+    traces.append({"type": "bar", "x": [x[i] for i in miss], "y": [top] * len(miss), "name": "no data", "width": width, "showlegend": True,
+                   "marker": {"pattern": HATCH, "line": {"width": 0}}, "hovertext": [f"<b>{labels[i]}</b><br>no data (no file)" for i in miss], "hoverinfo": "text"})
+    lay = {"height": 260, "margin": {"l": 56, "r": 14, "t": 8, "b": 34}, "paper_bgcolor": "white", "plot_bgcolor": "white", "barmode": "stack", "bargap": 0,
+           "uirevision": uirev, "dragmode": False, "font": {"color": INK}, "hoverlabel": {"bgcolor": "white", "font": {"size": 12}},
+           "legend": {"orientation": "h", "y": -0.18, "x": 0, "font": {"size": 11}},
+           "xaxis": {**_axes_common(), "type": "date", "range": xr, **({"tickformat": "%a %d %b\n%H:00", "nticks": 12} if hourly else {})},
+           "yaxis": {**_axes_common(), "showgrid": True, "gridcolor": GRID, "rangemode": "tozero",
+                     **({"tickformat": ".0%"} if mode == "share" else {"tickformat": ",.0f"})},
+           "annotations": _gap_notes(x, has, gap_min, "paper")}
+    if mode == "share":
+        lay["barnorm"] = "fraction"
+    return {"data": traces, "layout": lay}

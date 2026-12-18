@@ -17,6 +17,21 @@ from src import config as C
 
 P = C.PROCESSED_DIR
 WEEKDAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+SEG = C.SEGMENT_CLASSES
+DUR = C.DURATION_CLASSES_ALL
+CLASS_SERIES = ("stationary", "mobile_brief", "mobile_long", "unknown", "anomalous")
+
+
+def class_lookup(segs, durs):
+    """bool[30] over cls = segment index * 6 + duration index: True where both classes are allowed. None = no filter."""
+    segs, durs = set(segs if segs is not None else SEG), set(durs if durs is not None else DUR)
+    if len(segs) == len(SEG) and len(durs) == len(DUR):
+        return None
+    t = np.zeros(C.N_CLASS_CODES, bool)
+    for i, sname in enumerate(SEG):
+        for j, dname in enumerate(DUR):
+            t[i * len(DUR) + j] = sname in segs and dname in durs
+    return t
 
 
 class Cube:
@@ -34,6 +49,9 @@ class Cube:
         self.ev, self.unl, self.anom, self.out = (np.zeros(n) for _ in range(4))
         self.ev[idx], self.unl[idx] = th.n_events.to_numpy(), th.n_unlocated.to_numpy()
         self.anom[idx], self.out[idx] = th.n_anomalous.to_numpy(), th.outage_minutes.to_numpy()
+        self.cls = {k: np.zeros(n) for k in CLASS_SERIES}
+        for k in CLASS_SERIES:
+            self.cls[k][idx] = th["n_anomalous" if k == "anomalous" else f"n_{k}"].to_numpy()
         h = np.arange(n)
         self.day = h // 24
         self.hod = h % 24
@@ -76,6 +94,22 @@ class Cube:
         return {"ev": np.where(ok, self.ev[s], 0.0), "out": np.where(ok, self.out[s], 0.0), "has": self.has[s],
                 "sel": self.hw_ok(hw)[s]}
 
+    def class_daily(self, hw=None) -> dict:
+        ok = self.hw_ok(hw) & self.has
+        return {k: np.where(ok, v, 0.0).reshape(-1, 24).sum(1) for k, v in self.cls.items()}
+
+    def class_hourly(self, h0: int, h1: int, hw=None) -> dict:
+        ok = (self.hw_ok(hw) & self.has)[h0:h1]
+        return {k: np.where(ok, v[h0:h1], 0.0) for k, v in self.cls.items()}
+
+    def hour_mask(self, ranges, hw=None) -> np.ndarray:
+        """bool[n_hours]: hours inside ANY of the ranges (None = whole history) and inside the weekday-hour selection."""
+        m = np.zeros(self.n_hours, bool)
+        for r in ranges:
+            a, b = self.clip(r)
+            m[a:b] = True
+        return m & self.hw_ok(hw) & self.has
+
     # ------------------------------------------------------------------ KPIs
     def totals(self, rng, hw=None) -> dict:
         h0, h1 = self.clip(rng)
@@ -111,18 +145,24 @@ class Cube:
                 parent = {5: np.full(len(r7), -1, np.int64)}
                 par = np.array([h3i.cell_to_parent(int(c), 5) for c in r7.h3_int], dtype=np.int64)
                 parent[5] = pd.Index(self._cells[5].h3_int).get_indexer(par)
-                self._ch = (t.hour_idx.to_numpy(), row7.astype(np.int32), t.n_events.to_numpy(), t.dur_s.to_numpy(), parent)
+                self._ch = (t.hour_idx.to_numpy(), row7.astype(np.int32), t.n_events.to_numpy(), t.dur_s.to_numpy(), parent,
+                            t.cls.to_numpy())
         return self._ch
 
-    def window(self, rng, hw, res: int) -> dict:
+    def window(self, rng, hw, res: int, cls_ok=None) -> dict:
         """Per-cell event count, summed duration and distinct active days inside the selection, aligned with the rows of
         cells[res] (res 5 or 7), plus the selection's total located events (cells not drawn included)."""
-        hour, row7, n, dur, parent = self._load_ch()
+        hour, row7, n, dur, parent, cls = self._load_ch()
         h0, h1 = self.clip(rng)
         a, b = np.searchsorted(hour, [h0, h1])
         hr, cell, n, dur = hour[a:b], row7[a:b], n[a:b], dur[a:b]
+        k = None
         if hw:
             k = self.hw_ok(hw)[hr]
+        if cls_ok is not None:
+            kc = cls_ok[cls[a:b]]
+            k = kc if k is None else k & kc
+        if k is not None:
             hr, cell, n, dur = hr[k], cell[k], n[k], dur[k]
         total = float(n.sum())
         if res != 7:
@@ -149,3 +189,62 @@ def confidence(n, days, data_days: int) -> np.ndarray:
     md = min(md, max(1, math.ceil(fm * data_days)))
     n, days = np.asarray(n), np.asarray(days)
     return np.where((n >= hn) & (days >= hd), "high", np.where((n >= mn) & (days >= md), "medium", "sparse"))
+
+
+# ----------------------------------------------------------------------------- map layers: mobile_long lines, anomaly points
+class Layers:
+    """Segment lines and anomaly points for the map. Both tables are loaded once (lazily), shuffled with a fixed seed so
+    that "the first N inside the view" is a fixed random sample (stable while panning), and filtered with numpy."""
+
+    def __init__(self, cube: Cube):
+        self.cube = cube
+        self._lock = threading.Lock()
+        self._seg = self._ano = None
+
+    def _hour_idx(self, ts: pd.Series) -> np.ndarray:
+        return ((ts - self.cube.origin) / pd.Timedelta(hours=1)).to_numpy().astype(np.int64) if len(ts) else np.zeros(0, np.int64)
+
+    def seg(self):
+        with self._lock:
+            if self._seg is None:
+                d = pd.read_parquet(P / "segments.parquet", columns=["start_dt", "duration_s", "start_lon", "start_lat", "end_lon", "end_lat"])
+                d = d.sample(frac=1.0, random_state=7).reset_index(drop=True)
+                self._seg = {"h": np.floor(self._hour_idx(d.start_dt)).astype(np.int32), "dur": d.duration_s.to_numpy(np.int64),
+                             "lon0": d.start_lon.to_numpy(np.float32), "lat0": d.start_lat.to_numpy(np.float32),
+                             "lon1": d.end_lon.to_numpy(np.float32), "lat1": d.end_lat.to_numpy(np.float32)}
+                self._seg["dclass"] = np.searchsorted(C.DURATION_CLASS_EDGES_S, self._seg["dur"], side="right").astype(np.int8)
+                self._seg["bin"] = np.searchsorted(C.SEGMENT_BIN_EDGES_S, self._seg["dur"], side="right").astype(np.int8)
+            return self._seg
+
+    def ano(self):
+        with self._lock:
+            if self._ano is None:
+                d = pd.read_parquet(P / "anomalies.parquet", columns=["hour_idx", "lon", "lat", "flag", "duration_s", "implied_speed_kmh"])
+                d = d.sample(frac=1.0, random_state=7).reset_index(drop=True)
+                self._ano = d
+            return self._ano
+
+    @staticmethod
+    def _in_view(lon, lat, bounds):
+        if bounds is None:
+            return np.ones(len(lon), bool)
+        x0, y0, x1, y1 = bounds
+        return (lon >= x0) & (lon <= x1) & (lat >= y0) & (lat <= y1)
+
+    def segments(self, hmask, dur_ok, bounds, cap: int):
+        """-> (indices of the lines to draw, number of lines matching in view). dur_ok: bool[6] over duration classes."""
+        S = self.seg()
+        m = hmask[S["h"]] & dur_ok[S["dclass"]]
+        if bounds is not None:
+            x0, y0, x1, y1 = bounds
+            m &= ((S["lon0"] >= x0) & (S["lon0"] <= x1) & (S["lat0"] >= y0) & (S["lat0"] <= y1)) | \
+                 ((S["lon1"] >= x0) & (S["lon1"] <= x1) & (S["lat1"] >= y0) & (S["lat1"] <= y1))
+        idx = np.flatnonzero(m)
+        return idx[:cap], len(idx)
+
+    def anomalies(self, hmask, bounds, cap: int):
+        A = self.ano()
+        m = hmask[A.hour_idx.to_numpy()] & self._in_view(A.lon.to_numpy(), A.lat.to_numpy(), bounds)
+        idx = np.flatnonzero(m)
+        counts = A.flag.iloc[idx].value_counts().to_dict()
+        return A.iloc[idx[:cap]], len(idx), counts

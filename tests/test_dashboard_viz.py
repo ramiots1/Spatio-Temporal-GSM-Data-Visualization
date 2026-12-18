@@ -96,7 +96,7 @@ needs_data = pytest.mark.skipif(not (C.PROCESSED_DIR / "cells_r5.parquet").exist
 def test_callback_returns_figure_legend_and_caps_cells():
     from dashboard import app as A
     sel = {"rng": None, "hw": None, "n": 0}
-    args = ("explore", None, None, None, None)
+    args = ("explore", None, None, None, None, ["hex"], list(C.SEGMENT_CLASSES), list(C.DURATION_CLASSES_ALL), ["sparse"])
     fig, legend, status, key = A.update("auto", None, sel, *args, None)
     assert "r5" in status and fig["data"] and key.startswith("5:")
     assert A.update("auto", None, sel, *args, key)[0] is A.no_update   # same view -> nothing re-sent

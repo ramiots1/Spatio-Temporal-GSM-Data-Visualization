@@ -100,12 +100,12 @@ def test_diverging_palette_is_cvd_separable():
 
 def test_map_views_window_compare_and_empty():
     import dashboard.app as app
-    win = ("win", (24 * 60, 24 * 90), frozenset({(1, 8), (1, 9)}))
+    win = ("win", (24 * 60, 24 * 90), frozenset({(1, 8), (1, 9)}), None)
     fig, res, n, note, breaks, extra = app.make_figure(9, None, win)          # r9 has no per-hour data -> r7
     assert res == 7 and "r9" in note and n > 0 and breaks is not None
-    cmp_ = ("cmp", (0, 24 * 30), (24 * 365, 24 * 395), None)
+    cmp_ = ("cmp", (0, 24 * 30), (24 * 365, 24 * 395), None, None)
     fig, res, n, note, breaks, extra = app.make_figure(7, None, cmp_)
     assert n == extra["drawn"] > 0 and all(t["marker"]["opacity"] == 0.9 for t in fig["data"] if t["type"] == "choroplethmap")
-    empty = ("win", (24 * 240, 24 * 250), None)                               # Oct 2023: no files
+    empty = ("win", (24 * 240, 24 * 250), None, None)                               # Oct 2023: no files
     fig, res, n, *_ = app.make_figure(5, None, empty)
     assert n == 0                                                            # nothing drawn: unknown, not zero
