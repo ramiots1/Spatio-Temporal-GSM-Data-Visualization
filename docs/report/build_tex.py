@@ -1,7 +1,7 @@
-"""Convert REPORT.md into docs/report/report.tex (pdfLaTeX, figures from docs/figures/).
+"""Convert the full REPORT.md into docs/report/report_full.tex (the short report is build_short.py -> report.tex) (pdfLaTeX, figures from docs/figures/).
 
 Usage:  python docs/report/build_tex.py
-Then compile docs/report/report.tex with pdflatex (twice, for the table of contents).
+Then compile docs/report/report_full.tex with pdflatex (twice, for the table of contents).
 
 The converter only handles the Markdown that REPORT.md uses: headings, paragraphs, bullet lists
 (with indented continuation lines), pipe tables, a blockquote, **bold**, *italic*, `code`.
@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "REPORT.md"
-OUT = Path(__file__).resolve().parent / "report.tex"
+OUT = Path(__file__).resolve().parent / "report_full.tex"
 FIG_DIR = ROOT / "docs" / "figures"
 
 # Figures: file -> caption. Placed after the first block that mentions the file name,

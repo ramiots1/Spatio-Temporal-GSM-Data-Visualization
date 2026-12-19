@@ -290,3 +290,6 @@ h1 { font-size:18px; letter-spacing:-.01em; white-space:nowrap; }
 .fz-list { padding:0; margin:4px -4px 0; }
 .fz { padding:6px 4px; }
 .fz .nm { font-size:12.5px; }
+/* inspector: "Why this forecast" (model explanation) */
+ul.why { margin:4px 0 0 0; padding-left:18px; font-size:12px; line-height:1.5; font-variant-numeric:tabular-nums; }
+ul.why li.muted { color:var(--muted); list-style:none; margin-left:-18px; }

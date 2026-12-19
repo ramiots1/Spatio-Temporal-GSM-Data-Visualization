@@ -21,7 +21,11 @@ Future: FC_HORIZON days after the last date, RECURSIVE: day t+1 is predicted, it
 history as if observed, then t+2 is predicted from it, and so on. One model serves every horizon; errors compound with
 the horizon (a direct approach would need 7 models and 7 shifted feature sets).
 
-Writes forecast.parquet, forecast_metrics.json, docs/figures/forecast_feature_importance.png
+Explanations (model explanation of the model estimate, not causes): LightGBM's built-in TreeSHAP contributions
+(predict(..., pred_contrib=True)) of the mean model for every test and forecast row -> forecast_contrib.parquet; their
+mean |contribution| per feature on the test period -> docs/figures/forecast_contrib_global.png.
+
+Writes forecast.parquet, forecast_metrics.json, forecast_contrib.parquet, docs/figures/forecast_feature_importance.png
 """
 from __future__ import annotations
 
@@ -34,6 +38,7 @@ import numpy as np
 import pandas as pd
 
 from src import config as C
+from src.explain import FC_LABELS, contributions
 
 P = C.PROCESSED_DIR
 FEATURES = ["lag1", "lag2", "lag7", "roll7", "roll28", "std7", "days_since", "weekday", "weekend", "ramadan", "holiday",
@@ -223,6 +228,7 @@ def forecast_future(G, models, rows, prof, nb, S, E):
         df = panel(G2, {k: v for k, v in feats.items()}, rows, prof, S2[:, :t + 1], np.array([t]))
         pr = {k: m.predict(df[FEATURES]) for k, m in models.items()}
         p = np.maximum(pr["mean"], 0)
+        contrib, bias = contributions(models["mean"], df[FEATURES])
         S2[:, t] = tail
         S2[rows, t] = p
         same = tot[(tot.index.weekday == day.weekday())].dropna().tail(6)
@@ -230,7 +236,9 @@ def forecast_future(G, models, rows, prof, nb, S, E):
         E2[:, t] = S2[:, t] / 100 * exp_total
         out.append(pd.DataFrame({"cell_i": np.arange(len(rows)), "date": day, "predicted": p,
                                  "p10": np.maximum(pr[C.FC_QUANTILES[0]], 0), "p90": np.maximum(pr[C.FC_QUANTILES[1]], 0),
-                                 "expected_day_events": exp_total, "horizon": h + 1}))
+                                 "expected_day_events": exp_total, "horizon": h + 1, "raw": pr["mean"], "bias": bias,
+                                 **{f"c_{f}": contrib[:, j] for j, f in enumerate(FEATURES)},
+                                 **{f"v_{f}": df[f].to_numpy() for f in FEATURES}}))
     return pd.concat(out, ignore_index=True)
 
 
@@ -251,6 +259,28 @@ def importance_plot(model, path) -> pd.Series:
     fig.savefig(path)
     plt.close(fig)
     return imp.sort_values(ascending=False)
+
+
+def contrib_plot(imp_gain: pd.Series, mean_abs: pd.Series, path) -> None:
+    """Global explanation: mean |contribution| (pp of share) next to the gain importance, same feature order."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    order = mean_abs.sort_values().index
+    fig, axes = plt.subplots(1, 2, figsize=(9.6, 4.6), dpi=130, sharey=True)
+    for ax, ser, lab, fmt in ((axes[0], mean_abs[order], "mean |contribution| (pp of share), test period", "{:.4f}"),
+                              (axes[1], imp_gain.reindex(order), "share of total gain", "{:.1%}")):
+        ax.barh([FC_LABELS[f] for f in order], ser.values, color="#555555")
+        for i, v in enumerate(ser.values):
+            ax.text(v, i, " " + fmt.format(v), va="center", fontsize=7.5)
+        ax.set_xlabel(lab, fontsize=9)
+        ax.spines[["top", "right"]].set_visible(False)
+        ax.tick_params(labelsize=8)
+    axes[0].set_title("Contributions (TreeSHAP)", fontsize=10)
+    axes[1].set_title("Gain importance", fontsize=10)
+    fig.tight_layout()
+    fig.savefig(path)
+    plt.close(fig)
 
 
 def main() -> None:
@@ -279,7 +309,12 @@ def main() -> None:
         f"test {len(te):,} ({te.date.nunique()} days)")
     models, best = fit_models(tr, va)
     lap(f"models fitted, best iterations {best}")
-    te["predicted"] = np.maximum(models["mean"].predict(te[FEATURES]), 0)
+    te["raw"] = models["mean"].predict(te[FEATURES])
+    te["predicted"] = np.maximum(te.raw, 0)
+    contrib, bias = contributions(models["mean"], te[FEATURES])
+    gap = float(np.abs(contrib.sum(axis=1) + bias - te.raw).max())
+    assert gap < 1e-6, f"contributions do not sum to the prediction (max gap {gap})"
+    mean_abs = pd.Series(np.abs(contrib).mean(axis=0), index=FEATURES)
     te["p10"] = np.maximum(models[C.FC_QUANTILES[0]].predict(te[FEATURES]), 0)
     te["p90"] = np.maximum(models[C.FC_QUANTILES[1]].predict(te[FEATURES]), 0)
     te["base_lag7"], te["base_roll7"] = te.lag7, te.roll7
@@ -298,7 +333,10 @@ def main() -> None:
            "best_iterations": {str(k): v for k, v in best.items()}, "target": "share of the day's located events, in %",
            "metrics_common": m, "metrics_all_rows_baseline_nan_as_0": m_all, "best_baseline": best_base,
            "mae_improvement_vs_best_baseline_pct": 100 * (1 - m["model"]["mae"] / m[best_base]["mae"]),
-           "p10_p90_coverage": cover, "importance_gain": imp.round(4).to_dict()}
+           "p10_p90_coverage": cover, "importance_gain": imp.round(4).to_dict(),
+           "contrib_mean_abs_pp": mean_abs.sort_values(ascending=False).round(6).to_dict(),
+           "contrib_bias_pp": float(bias[0]), "contrib_max_sum_gap": gap}
+    contrib_plot(imp, mean_abs, C.FIG_DIR / "forecast_contrib_global.png")
     lap("test metrics computed")
     fut = forecast_future(G, models, rows, prof, nb, S, G["E"])
     lap(f"future: {fut.date.min().date()} -> {fut.date.max().date()} (recursive)")
@@ -323,6 +361,16 @@ def main() -> None:
     out["lon"] = out.h3_int.map(lambda c: lat_lon[c][1])
     out.to_parquet(P / "forecast.parquet", index=False)
     lap(f"forecast.parquet: {len(out):,} rows")
+    ct = pd.DataFrame({"h3_int": cells[te.cell_i.to_numpy()], "date": te.date.to_numpy(), "is_future": False,
+                       "raw": te.raw.to_numpy(), "bias": bias,
+                       **{f"c_{f}": contrib[:, j] for j, f in enumerate(FEATURES)},
+                       **{f"v_{f}": te[f].to_numpy() for f in FEATURES}})
+    cf = fut.assign(h3_int=cells[fut.cell_i.to_numpy()], is_future=True)[ct.columns]
+    ct = pd.concat([ct, cf], ignore_index=True)
+    ct[[c for c in ct if c.startswith(("c_", "v_")) or c in ("raw", "bias")]] = \
+        ct[[c for c in ct if c.startswith(("c_", "v_")) or c in ("raw", "bias")]].astype(np.float32)
+    ct.to_parquet(P / "forecast_contrib.parquet", index=False)
+    lap(f"forecast_contrib.parquet: {len(ct):,} rows (contributions + bias = raw prediction, max gap {gap:.1e})")
     print(json.dumps({k: v for k, v in res.items() if k not in ("importance_gain",)}, indent=2))
     print("importance:", imp.round(3).to_dict())
 

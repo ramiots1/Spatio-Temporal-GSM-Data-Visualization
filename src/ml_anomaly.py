@@ -123,19 +123,29 @@ def training_sample(rng: np.random.Generator) -> pd.DataFrame:
     return tbl.to_pandas()
 
 
-def fit(sample: pd.DataFrame, density: pd.Series):
+def training_features(sample: pd.DataFrame, density: pd.Series):
+    """-> (speed_clip, {model: training feature table}, {model: (reason cols, median, robust scale)})."""
     sp, ns = split_mask(sample)
     speed_clip = float(sample.loc[sp, "implied_speed_kmh"].quantile(C.ANOMALY_SPEED_CLIP_Q))
     X = build_features(sample, density, speed_clip)
-    models, stats, typical = {}, {}, {}
+    Xs, stats = {}, {}
+    for name, m in (("spatial", sp), ("non-spatial", ns)):
+        Xm = X.loc[m, MODELS[name]]
+        assert not Xm.isna().any().any(), f"NaN in {name} training features"
+        rc = [c for c in MODELS[name] if c in REASON_FEATURES]
+        Xs[name], stats[name] = Xm, (rc, *robust_stats(Xm, rc))
+    return speed_clip, Xs, stats
+
+
+def fit(sample: pd.DataFrame, density: pd.Series):
+    sp, ns = split_mask(sample)
+    speed_clip, Xs, stats = training_features(sample, density)
+    models, typical = {}, {}
     for name, m in (("spatial", sp), ("non-spatial", ns)):
         cols = MODELS[name]
-        Xm = X.loc[m, cols]
-        assert not Xm.isna().any().any(), f"NaN in {name} training features"
+        Xm = Xs[name]
         models[name] = IsolationForest(n_estimators=C.ANOMALY_TREES, contamination="auto", random_state=C.SEED,
                                        n_jobs=-1).fit(Xm.to_numpy(np.float32))
-        rc = [c for c in cols if c in REASON_FEATURES]
-        stats[name] = (rc, *robust_stats(Xm, rc))
         typical[name] = {"duration_s": float(sample.loc[m, "duration_s"].median())}
         print(f"  {name}: trained on {len(Xm):,} events, {len(cols)} features", flush=True)
     return models, stats, speed_clip, typical

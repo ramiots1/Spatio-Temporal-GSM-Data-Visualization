@@ -1,0 +1,726 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{microtype}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{array}
+\usepackage{adjustbox}
+\usepackage{enumitem}
+\usepackage{caption}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage[hidelinks]{hyperref}
+\graphicspath{{../figures/}}
+\setlist{itemsep=2pt,topsep=4pt}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\captionsetup{font=small,labelfont=bf}
+\emergencystretch=2em
+\newcommand{\todo}[1]{\textcolor{red!70!black}{\textit{[#1]}}}
+
+\title{REPORT: HAICK 2026 GSM Spatio-Temporal Visualization}
+\author{HAICK 2026 --- Spatio-Temporal GSM Data Visualization}
+\date{\today}
+
+\begin{document}
+\maketitle
+\tableofcontents
+\clearpage
+\begin{quote}\itshape Every claim here must be backed by computed output from the pipeline.\end{quote}
+
+
+\section{Exploration \& hypotheses}
+
+All numbers below come from \texttt{python -\allowbreak{}m src.\allowbreak{}eda} (full log: \texttt{docs/\allowbreak{}eda\_\allowbreak{}output.\allowbreak{}txt}, figures: \texttt{docs/\allowbreak{}figures/\allowbreak{}}).
+
+\paragraph{Volume and nulls}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item 16,113,835 event rows in 334 daily files (2023-03-01 $\rightarrow$ 2024-03-30). Every row has the description ``Signal GSM \textless{} 30\%''.
+\item \texttt{StartLongLat} is null in 21.12\% of rows (3,403,186); \texttt{EndLongLat} in only 0.10\% (16,862). Both null: 16,557 rows; start present but end null: 305.
+\item 106 rows have no end date/time, and 107 have no \texttt{TotalDuration} and no \texttt{EventValue}: events that never closed.
+\item \texttt{EventType} exists in only 2 files (0.79\% of rows), so it is not usable.
+\end{itemize}
+
+\paragraph{Dates and midnight}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item Dates are DD/MM/YYYY: the first field exceeds 12 in 9,867,511 rows, the second never does; 0 start dates fail to parse.
+\item The start date equals the file date for 100\% of rows. A file therefore contains the events that \emph{start} that day. Consequently an event can never be repeated in the next file.
+\item 2,500 events cross midnight (end date after start date). 44 span 2 or more midnights; the maximum is 32 days.
+\item Exact-duplicate events (same start, end, both coordinates, duration, value): 675 groups / 884 surplus rows (0.005\%), all inside a single file, none across files.
+\item Events sharing only (start, end) timestamps are common (157,049 groups, 162,231 surplus rows): different vehicles do coincide, so timestamps alone must not be used to deduplicate.
+\end{itemize}
+
+\paragraph{Durations}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item \texttt{TotalDuration} always matches HH:MM:SS (0 unparseable) and equals end - start exactly in 16,113,725 rows. 3 rows have end before start (e.g. 08/03/2023 16:19:54 $\rightarrow$ 16:15:50, duration 00:04:04): data errors.
+\item Quantiles (s): p5 21, median 110, p75 254, p95 727, p99 1,410, p99.9 2,826; mean 212. Max 2,757,028 s ($\sim$31.9 days).
+\item 4,075 events last 0 s; 6,551 last $\geq$ 1 h; 51 last $\geq$ 24 h. Those 51 are not continuous outages: 54.9\% have no start coordinate and none has start == end, and 4 of the 8 longest start at the same spot (0.2327 , 29.2568), lasting 13-32 days $\rightarrow$ these look like a vehicle parked in a dead area.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{duration_hist.png}
+\caption{Distribution of TotalDuration (log-log, 2M-event sample), with 1 min, 1 h and 24 h marks.}
+\label{fig:duration_hist}
+\end{figure}
+
+\paragraph{Coordinates}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item Longitude-first confirmed: 0 rows parse only when swapped; 12,710,642 start and 16,096,966 end coordinates are valid lon,lat. 0 unparseable.
+\item Robust extent (p0.1 - p99.9): lon -8.15 $\rightarrow$ 9.58, lat 21.33 $\rightarrow$ 37.01. Absolute extremes are far outside Algeria (start lon -32.31 $\rightarrow$ 143.02, lat -26.31 $\rightarrow$ 44.83). Outside a rough Algeria box: 10 start and 8 end coordinates (no (0,0) pair).
+\item Start missing is \textbf{not random}: 6.3\% for events \textless{} 1 min, 25.7\% for 1-5 min, 31.8\% for 5-30 min, 38.0\% for 0.5-2 h, 54.1\% for $\geq$ 2 h. It is stable across months (20.4-22.5\%) except December 2023 (17.1\%).
+\item Hypothesis: the start position is missing when the GPS had no fix at the moment the signal dropped, which happens more for events that begin in the worst places (and last longest). Dropping rows without a start would therefore bias against long outages.
+\item 3.63\% of rows with a start coordinate have start == end (461,753).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{coords_density.png}
+\caption{Start coordinates (2M-event sample, log count): the fleet's roads and the dense north.}
+\label{fig:coords_density}
+\end{figure}
+
+\paragraph{Repeated coordinates}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item 7,749,308 distinct start strings, yet the top 100 cover only 0.54\% of rows: coordinates are almost all unique.
+\item 11 coordinates stand out with 1,796-12,121 occurrences each and start == end in 98-100\% of cases, seen on 54-305 different days. Median durations are 47-171 s. The Algiers point (3.26144 , 36.79319) is only the 7th (5,923 starts / 7,762 ends, 136 days), not the dominant one. These look like fixed places where the GPS is stuck or where vehicles park/stop (depots, terminals); they will inflate hexagon counts.
+\item A second group is not exact repeats but jitter around one spot (e.g. 3.18092 , 36.74208 and variants, 200-440 each, start != end): stationary vehicles, which is why aggregation by hexagon rather than exact coordinate is needed.
+\end{itemize}
+
+\paragraph{Time patterns and fleet activity}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item Mean events per file: Mon 61,220, Tue 63,746, Wed 60,665, Thu 60,814, \textbf{Fri 8,145}, \textbf{Sat 22,596}, Sun 61,942. Fri+Sat average 15,445 vs 61,670 on other days (ratio 0.25; Friday 0.13, Saturday 0.37). The Fri/Sat dip is the dominant signal and is fleet activity, not network quality.
+\item Daily events range 14 $\rightarrow$ 76,364 (median 60,395).
+\item Hour profile (start hour, share of day): on non-weekend days 10-11h peaks at $\sim$11.4\% each and 8-15h holds $\sim$80\% (80.3\%); on Fri/Sat the profile is flatter, with more evening events (17-21h: 5.4\% / 4.8\% / 3.8\% / 3.1\% / 2.4\% vs 3.4\% / 2.2\% / 1.5\% / 1.1\% / 0.8\%) and a higher night share.
+\item \textbf{Data holes inside present months}: 2023-12-10 $\rightarrow$ 12-14 have only 49, 14, 37, 79 and 128 events (raw rows), 2023-12-15 has no file, 2023-12-17 has 32,015 (about half of a normal day), and the two Saturdays around the hole are also almost empty (12-09: 1,376 and 12-16: 58 raw rows vs $\sim$23,000 typical). The 2023-10 and 2023-11 folders do not exist. These days must be flagged ``no / partial data'', not shown as healthy.
+\item Other low non-weekend days (\textless{} 50\% of the median): 2023-05-01, 06-28, 06-29, 07-05, 07-19, 09-28, 2024-01-01 (4,037 - 12,184 events): holidays or collection issues; to confirm during cleaning.
+\item The last file is 2024-03-30; whether 03-31 exists cannot be determined from the files.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{events_per_day.png}
+\caption{Events per day. Red: Friday/Saturday; hatched: no file (no data, not zero events).}
+\label{fig:events_per_day}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{weekday_hour.png}
+\caption{Mean events per day by weekday, and start-hour profile (Fri+Sat vs other days).}
+\label{fig:weekday_hour}
+\end{figure}
+
+\paragraph{EventValue}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item Range 0 $\rightarrow$ 29, mean 26.4; 0 rows $\geq$ 30 (no contradiction of the trigger), 107 nulls, 11,508 zeros. The distribution is piled against the threshold (29: 5.1M rows, 28: 3.3M, 27: 2.3M), i.e. it mostly records the value at the moment of the drop, not the depth of the outage. It stays out of the core views, as planned.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{eventvalue.png}
+\caption{EventValue distribution (log count): piled against the 30\% trigger.}
+\label{fig:eventvalue}
+\end{figure}
+
+\textbf{Hypotheses to test next} 1. Event counts per hexagon must be normalized by fleet activity (events per active day, or per vehicle-pass proxy), otherwise the map mostly shows where the fleet drives. 2. Stationary/stuck coordinates (start == end, repeated across many days) behave differently from moving drops and should be separated. 3. Long durations ($\geq$ 1 h, and especially $\geq$ 24 h) are mostly stationary or parked vehicles, not network outages. 4. Missing start coordinates are informative (more frequent for long events), so imputing from the end point and flagging them is better than dropping them.
+
+
+\section{Data process \& pipeline}
+
+
+\subsection{Parsing \& cleaning (delimiter, encoding, decimals, dates)}
+
+\todo{This section is still empty in REPORT.md.}
+
+
+\subsection{Midnight / multi-day events and cross-file duplicates}
+
+\todo{This section is still empty in REPORT.md.}
+
+
+\subsection{GPS anomaly rules}
+
+\todo{This section is still empty in REPORT.md.}
+
+
+\subsection{H3 resolutions \& aggregation choices}
+
+\texttt{python -\allowbreak{}m src.\allowbreak{}aggregate} (about 30 s) reads \texttt{events.\allowbreak{}parquet} and writes the files the dashboard will use. Reconciliation checks run at the end of every run and all pass: hourly rows flagged as an event's start hour = 16,112,951 = non-duplicate events; hourly minutes 56,876,332.0 vs sum of durations 56,876,331.9 min; each cell table sums to the 16,005,748 located analysis events.
+
+\textbf{Analysis set.} Cell, daily, cell-day and segment tables use events that are not duplicates (884 excluded) and not repeated-coordinate hotspots (90,638 further events excluded): 16,022,313 events, of which 16,005,748 have a location (99.90\%). Hotspot events stay in \texttt{hourly.\allowbreak{}parquet} with \texttt{flag\_\allowbreak{}hotspot}, and each cell reports \texttt{n\_\allowbreak{}hotspot\_\allowbreak{}events}, so depot / stuck-GPS cells can be drawn as such instead of looking like network dead zones (10 r7 cells contain hotspots).
+
+\textbf{Resolutions.} Events are indexed at H3 r5 (avg edge $\sim$8.5 km), r7 ($\sim$1.2 km) and r9 ($\sim$174 m); the three are one hierarchy. Occupied cells: 2,039 (r5), 25,295 (r7), 180,222 (r9). For the map's intermediate zoom levels, \texttt{src.\allowbreak{}aggregate} also derives r6 (7,842 cells) and r8 (70,007 cells) from each event's r9 parent. Cells absent from the tables have no data; they are not ``no outage''. Which resolution is shown at which zoom is a dashboard decision (section 3).
+
+\textbf{Hour splitting} (\texttt{hourly.\allowbreak{}parquet}, 17,058,882 rows, 1.0587 rows per event). An event occupies [start, start + TotalDuration); one row is written per clock hour it touches, with \texttt{minutes\_\allowbreak{}in\_\allowbreak{}hour} (so a 23:50 $\rightarrow$ 00:20 event gives 10 min in the 23:00 hour and 20 min in the 00:00 hour of the next day, and a 765-hour event gives 766 rows). \texttt{is\_\allowbreak{}start\_\allowbreak{}hour} is true for exactly one row per event, so counting events uses that row and summing minutes uses all rows. Events with no duration or a 0 s duration become one 0-minute row. TotalDuration is used rather than end - start because the two agree for all but 5 rows, and 107 events have no end. Unit tests cover midnight crossing, an event ending exactly on the hour, zero/missing duration, a 49-hour event and the duplicate/hotspot filters.
+
+\textbf{Cell tables} (\texttt{cells\_\allowbreak{}r5.\allowbreak{}parquet} \ldots{} \texttt{cells\_\allowbreak{}r9.\allowbreak{}parquet}; \texttt{h3} = hex string, \texttt{h3\_\allowbreak{}int} = int64, \texttt{lat}/\texttt{lon} = cell centre): \texttt{event\_\allowbreak{}count}, \texttt{outage\_\allowbreak{}minutes} (total duration), \texttt{median\_\allowbreak{}duration\_\allowbreak{}s}, \texttt{p90\_\allowbreak{}duration\_\allowbreak{}s}, \texttt{distinct\_\allowbreak{}active\_\allowbreak{}days}, \texttt{first\_\allowbreak{}seen}/\texttt{last\_\allowbreak{}seen}, \texttt{share\_\allowbreak{}\textless{}segment\_\allowbreak{}class\textgreater{}} for the 5 classes, \texttt{anomaly\_\allowbreak{}share} (any anomaly flag), \texttt{end\_\allowbreak{}fallback\_\allowbreak{}share} (events positioned by their end point because the start was missing), \texttt{n\_\allowbreak{}hotspot\_\allowbreak{}events} and \texttt{confidence}.
+
+\textbf{Confidence thresholds} (\texttt{CONF\_\allowbreak{}HIGH} = 30 events and 10 distinct days; \texttt{CONF\_\allowbreak{}MEDIUM} = 10 events and 3 distinct days; otherwise \texttt{sparse}). Distinct days are required because events of the same day in the same cell are probably the same vehicle passing (assumption; there is no vehicle id), so days are the closer proxy for independent observations. Result:
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+res & high & medium & sparse \\
+\midrule
+r5 & 1,543 cells (75.7\%), 100.0\% of events & 231 (11.3\%), 0.0\% & 265 (13.0\%), 0.0\% \\
+r7 & 10,220 (40.4\%), 99.2\% & 4,809 (19.0\%), 0.5\% & 10,266 (40.6\%), 0.2\% \\
+r9 & 41,819 (23.2\%), 94.8\% & 29,041 (16.1\%), 3.1\% & 109,362 (60.7\%), 2.1\% \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+Median cell: r7 has 17 events over 11 days; r9 has 5 events over 5 days. At r9 most cells are sparse (60.7\%) while 94.8\% of events sit in high-confidence cells, so r9 must show confidence explicitly.
+
+\textbf{Other tables.} \texttt{cell\_\allowbreak{}daily\_\allowbreak{}r7.\allowbreak{}parquet} (1,166,308 rows): one row per (r7 cell, day with a file) that has events or spill-over outage minutes, with \texttt{n\_\allowbreak{}events}, \texttt{outage\_\allowbreak{}minutes} (hour-split, so attributed to the day the outage actually happened), \texttt{median\_\allowbreak{}duration\_\allowbreak{}s}, class counts and \texttt{share\_\allowbreak{}of\_\allowbreak{}day\_\allowbreak{}events} (the cell's share of that day's located analysis events). It is sparse: a missing (cell, day) pair on a day with a file means no event, never ``no data''. \texttt{segments.\allowbreak{}parquet} (2,057,786 rows): start $\rightarrow$ end coordinates, duration, displacement and speed of every \texttt{mobile\_\allowbreak{}long} event (analysis set).
+
+\textbf{Tables for the linked views} (\texttt{build\_\allowbreak{}timeline\_\allowbreak{}hourly}, \texttt{build\_\allowbreak{}cell\_\allowbreak{}hour}).
+
+\begin{itemize}
+\item \texttt{timeline\_\allowbreak{}hourly.\allowbreak{}parquet} (8,016 rows = 24 x 334 days with a file): per clock hour, \texttt{n\_\allowbreak{}events} (events counted at their \emph{start} hour), \texttt{n\_\allowbreak{}unlocated}, \texttt{n\_\allowbreak{}anomalous}, one count per segment class (\texttt{n\_\allowbreak{}stationary}, \texttt{n\_\allowbreak{}mobile\_\allowbreak{}brief}, \texttt{n\_\allowbreak{}mobile\_\allowbreak{}long}, \texttt{n\_\allowbreak{}unknown}; the five classes sum to the 16,022,313 events), \texttt{outage\_\allowbreak{}minutes} (time actually spent below 30\% inside that hour, from the hour-split table). Hours with no event are explicit rows with 0; hours of the 62 days without a file have \textbf{no row}, which is how the dashboard tells ``no events'' from ``no data''. Reconciliation (printed by \texttt{src.\allowbreak{}aggregate}): events 16,022,313, unlocated 16,565 and outage minutes 56,572,123.1 equal the \texttt{daily} totals.
+\item \texttt{cell\_\allowbreak{}hour\_\allowbreak{}r7.\allowbreak{}parquet} (8,876,179 rows, 32 MB): per (r7 cell, start hour, class code) the number of events and the sum of their durations; the class code is \texttt{segment\_\allowbreak{}class index x 6 + duration\_\allowbreak{}class index} (30 codes, the sixth duration value is ``no duration'', 107 events). It is sorted by hour so that a time window is a contiguous slice. Its totals equal \texttt{cells\_\allowbreak{}r7} (16,005,748 located events; 56,542,233 outage minutes). It lets the map be re-aggregated for any time range x weekday-hour x segment-class x duration-class selection without touching the 16 M event rows.
+\item \texttt{anomalies.\allowbreak{}parquet} (38,866 rows): the located events of \texttt{segment\_\allowbreak{}class = anomalous} (the map layer) with the \emph{first} rule that fired (priority order of \texttt{ANOMALY\_\allowbreak{}POINT\_\allowbreak{}FLAGS}) and \texttt{n\_\allowbreak{}flags}. Primary rule: \texttt{speed\_\allowbreak{}gt\_\allowbreak{}max} 38,860, \texttt{outside\_\allowbreak{}bbox} 4, \texttt{duration\_\allowbreak{}mismatch} 1, \texttt{end\_\allowbreak{}before\_\allowbreak{}start} 1 (the other 8 anomalous events have no usable position, so they cannot be drawn). There is no equivalent table at r9 (it would be about 7x larger), so filtered maps are limited to r5/r7.
+\end{itemize}
+
+
+\subsection{Missing days/months and fleet-activity normalization}
+
+\begin{itemize}
+\item \texttt{coverage\_\allowbreak{}calendar.\allowbreak{}parquet} has one row per day from 2023-03-01 to 2024-03-30 (396 days): 334 with a file, 62 without (all of October and November 2023, plus 2023-12-15).
+\item \texttt{daily.\allowbreak{}parquet} has the same 396 rows. For the 62 days without a file every measure (\texttt{n\_\allowbreak{}events}, \texttt{outage\_\allowbreak{}minutes}, located counts, \ldots{}) is NaN, not 0 (checked: 62 NaN). Outage minutes from long events that started earlier are attributed to the days they cover when those days have a file.
+\item \texttt{n\_\allowbreak{}events\_\allowbreak{}located} / \texttt{n\_\allowbreak{}events\_\allowbreak{}unlocated} / \texttt{located\_\allowbreak{}share} (overall 99.90\% located), \texttt{n\_\allowbreak{}hotspot\_\allowbreak{}events}, \texttt{n\_\allowbreak{}duplicate\_\allowbreak{}rows}, \texttt{n\_\allowbreak{}anomalous\_\allowbreak{}events}, \texttt{n\_\allowbreak{}cells\_\allowbreak{}r7} and \texttt{top\_\allowbreak{}cell\_\allowbreak{}share} (largest r7 cell's share of the day) are kept per day.
+\item Normalization for comparing periods: \texttt{activity\_\allowbreak{}index} = the day's events / median events of the same weekday over all days with a file (1.0 = typical). Its median is 1.000; 15 days fall below 0.5: 2023-12-09 to 12-14 and 12-16 (14 to 1,376 events; the December collection hole) and 2023-04-22, 05-01, 06-28, 06-29, 07-05, 07-19, 09-28, 2024-01-01 (3,996 to 12,005 events; holidays or collection issues, not explained by the data). \texttt{cell\_\allowbreak{}daily\_\allowbreak{}r7.\allowbreak{}share\_\allowbreak{}of\_\allowbreak{}day\_\allowbreak{}events} expresses each cell relative to the day's own volume, so comparisons between days do not just follow fleet activity. Both are descriptive normalizations of volume; they do not recover the vehicle count.
+\item Days with partial coverage (2023-12-09 to 12-14, 12-16 and 12-17) are included in these tables with their low counts; the dashboard has to mark them.
+\item \textbf{Partial days} (\texttt{src/\allowbreak{}time\_\allowbreak{}stats.\allowbreak{}py} $\rightarrow$ \texttt{day\_\allowbreak{}quality.\allowbreak{}parquet}): a day \emph{with} a file whose raw rows are below \texttt{PARTIAL\_\allowbreak{}DAY\_\allowbreak{}FRAC} = 20\% of the median raw rows of the same weekday (over the 334 days with a file). 14 days: the December collection hole (2023-12-09 to 12-14 and 12-16: 14 to 1,378 rows, 0.0-5.8\% of a typical day) and 7 public holidays (2023-05-01, 06-28, 06-29, 07-05, 07-19, 09-28, 2024-01-01: 4,037 to 12,184 rows, 6.1-18.5\%). They are the same 14 days as \texttt{activity\_\allowbreak{}index} \textless{} 0.2. 2023-12-17 (about half a day) is not partial. A partial day is not ``no data'': it is drawn with a lighter hatch and its events still count in totals, but it is left out of every baseline (the 7-day rolling mean, ``vs typical day'', surge detection, the weekday x hour averages) and of period comparisons, because one near-empty Wednesday would drag every ``typical Wednesday'' down.
+\item \textbf{Event durations per day / per hour} (\texttt{duration\_\allowbreak{}daily.\allowbreak{}parquet}, 334 rows; \texttt{duration\_\allowbreak{}hourly.\allowbreak{}parquet}, 7,910 rows): number of events with a duration, sum, mean and p25 / p50 / p75 of \texttt{TotalDuration}, by the day / clock hour of the event's start, same event set as the timelines. Quantiles cannot be summed from hourly totals, so they are computed from \texttt{events.\allowbreak{}parquet}. Reconciliation (printed by the step): 16,022,206 events = \texttt{daily.\allowbreak{}n\_\allowbreak{}events} 16,022,313 minus the 107 events without a duration. The step takes about 8 s and does not touch the outputs of \texttt{src.\allowbreak{}aggregate}.
+\end{itemize}
+
+
+\section{Graphical \& UX choices}
+
+\emph{Status: built (\texttt{dashboard/\allowbreak{}app.\allowbreak{}py}, \texttt{charts.\allowbreak{}py}, \texttt{query.\allowbreak{}py}, \texttt{inspector.\allowbreak{}py}, \texttt{geo.\allowbreak{}py}, \texttt{viz.\allowbreak{}py}, \texttt{assets/\allowbreak{}style.\allowbreak{}css}). Screenshots in \texttt{docs/\allowbreak{}figures/\allowbreak{}}.}
+
+
+\subsection{Encodings (one metric at a time)}
+
+\begin{itemize}
+\item \textbf{Marks.} H3 hexagons from the precomputed cell tables, so a hexagon holds many events and nothing is overplotted. Neighbouring hexagons are separated by a 0.5 px near-black outline (\#101010) on the dark basemap (Carto Dark Matter).
+\item \textbf{Colour = one metric}, chosen in the sidebar: \textbf{total outage time} (default: the sum of the cell's outage durations, i.e. events x mean duration, the quantity a dead zone costs), events, mean outage duration, or events per active day (events / distinct days with an event: separates a busy cell from a bad one). One legend at a time.
+\item \textbf{Scale.} 7 classes of equal width on a \textbf{log10} scale between the minimum and the \textbf{99th percentile} of the filled cells of the current resolution (the top class also holds everything above it, so a few extreme cells cannot compress the scale). The edges are computed on the whole table of the resolution, not on the cells in view, so colours do not change while panning; inside a time / hour / class selection they are recomputed on the selection. Example, total outage at r5: 0.03 h to $\geq$ 8,182 h; at r7: 0.02 h to $\geq$ 1,191 h. The legend prints the minimum and the clip value; its ``?'' popover lists all 7 class ranges.
+\item \textbf{Advanced: bivariate.} Events x mean duration on a 3x3 scale is kept as an option under ``Advanced'' (tertiles of log10 values per resolution, as before), with a lightness-ordered purple-orange palette (section 3.2).
+\item \textbf{Resolution.} Five levels of the same H3 hierarchy: r5 ($\sim$8.5 km), r6 ($\sim$3.2 km), r7 ($\sim$1.2 km), r8 ($\sim$461 m), r9 ($\sim$174 m); r6 and r8 are built from the r9 index of each event (7,842 and 70,007 occupied cells; every level sums to the same 16,005,748 located events). \emph{Auto} picks the finest level whose hexagons are still at least 14 px wide on screen (\texttt{DASH\_\allowbreak{}MIN\_\allowbreak{}HEX\_\allowbreak{}PX}). Zooming in therefore switches to smaller hexagons, which keeps them roughly the same size on screen (14-37 px), instead of enlarging the same few hexagons into large blobs. At latitude 33\textdegree{} this gives r5 up to zoom 7, r6 at 7.5-8.5, r7 at 9-9.5, r8 at 10-11 and r9 from 12. A fixed level can be chosen under ``Advanced''. Only hexagons inside the viewport are sent for r6-r9; if a view would need more than 30,000 hexagons a coarser resolution is drawn and the status chip says so.
+\item \textbf{Hover} shows the cell id, outage hours, event count, mean / median / p90 duration, distinct active days, confidence, the anomalous share and the share of events positioned from their end point.
+\end{itemize}
+
+
+\subsection{Colour-blind-safe palettes}
+
+All palettes were checked by simulating protanopia, deuteranopia and tritanopia (Machado et al. 2009 matrices, severity 1) and measuring OKLab distance x 100 (DeltaE); the checks are unit tests (\texttt{tests/\allowbreak{}test\_\allowbreak{}redesign.\allowbreak{}py}, \texttt{tests/\allowbreak{}test\_\allowbreak{}dashboard\_\allowbreak{}viz.\allowbreak{}py}, \texttt{tests/\allowbreak{}test\_\allowbreak{}linked\_\allowbreak{}views.\allowbreak{}py}, \texttt{tests/\allowbreak{}test\_\allowbreak{}layers\_\allowbreak{}inspector.\allowbreak{}py}), so a palette change that breaks them fails the build.
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}X>{\raggedright\arraybackslash}X}
+\toprule
+Palette & Use & Min DeltaE between neighbouring classes: normal / protan / deutan / tritan \\
+\midrule
+Sequential, 7 classes (\texttt{SEQ7}) & default map & 10.9 / 8.7 / 9.4 / 8.7 \\
+Bivariate 3x3 (\texttt{PALETTE}) & ``Advanced'' map & 11.7 / 9.5 / 11.2 / 9.8 (purple-only vs orange-only classes: 12.6 / 12.4 / 12.8 / 9.5) \\
+Diverging, 7 classes (\texttt{DIVERGING}) & compare mode, calendar ``vs typical day'', horizon chart & 9.5 / 9.5 / 9.4 / 8.3 (same step teal vs red-orange: 17.5 / 9.2 / 9.7 / 21.2) \\
+Segment classes (\texttt{SEG\_\allowbreak{}COLORS}) & stationary vs mobile, inspector & min over all pairs 9.9 in all four modes \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+\begin{itemize}
+\item \textbf{Sequential = matplotlib ``inferno''}, perceptually uniform, sampled from t = 0.32 to 0.98. The near-black start of inferno is cut: on a dark basemap it would disappear, and the lowest class must still read as ``a few events here'', not as background. OKLab lightness of the 7 classes: 0.40, 0.49, 0.57, 0.66, 0.75, 0.85, 0.96 against 0.20 for the basemap land, so brighter = more and the ordering survives any colour-vision deficiency. The fill contains \textbf{no blue} (reads as ``healthy / water'') and \textbf{no grey} (reads as ``no data''); a test checks every fill colour has OKLCH chroma $\geq$ 0.04 and a hue outside 200-265\textdegree{}.
+\item \textbf{Bivariate} (advanced): x = events grows towards purple, y = mean duration grows towards orange, and lightness rises with both (OKLab L from 0.36 for few/short to 0.80 for many/long), so ``brighter = worse'' still holds. Found by a random search in OKLCH maximising the minimum DeltaE over neighbours and over the mirror pairs (purple-only vs orange-only) in all four modes. The common Stevens purple-blue scale had been rejected earlier (worst pair DeltaE 2.2 for a deuteranope).
+\item \textbf{Diverging} (compare): teal = the cell's share of events fell in B (better), neutral dark grey (\#363636, OKLCH chroma 0) = about the same, red-orange = rose (worse); lightness rises symmetrically from the middle, so a bigger change is a brighter hexagon. Teal vs red-orange separates on the blue-yellow axis that red-green colour blindness keeps (protan 9.2 between same-size changes of opposite sign).
+\item \textbf{Segment classes}: the three movement classes are ordered (stationary $\rightarrow$ mobile \textless{} 5 min $\rightarrow$ mobile $\geq$ 5 min), so they are three shades of one hue (OKLCH h = 265, lightness 0.48 / 0.66 / 0.85: more movement = brighter on the dark card), unknown is a neutral grey (\#707070) and anomalous the same red as everywhere else (\#ff6b4a). Found by a search over hue, lightness and chroma; the smallest DeltaE over all 10 pairs and the four modes is 9.9 (test \texttt{test\_\allowbreak{}categorical\_\allowbreak{}colours\_\allowbreak{}cvd\_\allowbreak{}safe}, plus \texttt{test\_\allowbreak{}class\_\allowbreak{}palette\_\allowbreak{}is\_\allowbreak{}one\_\allowbreak{}hue\_\allowbreak{}ordered}).
+\item Limits, stated plainly: the default 7-class scale meets the $\geq$ 8 target between neighbours in all four modes, but classes two steps apart are of course closer in hue than in a categorical palette; the printed class ranges, the hover values and the dead-zone list are the secondary encodings. The dataviz skill's categorical validator does not apply to a sequential ramp (its lightness band rejects any ramp, by design).
+\end{itemize}
+
+
+\subsection{Missing data vs healthy coverage}
+
+\begin{itemize}
+\item \textbf{``Why are some areas empty?''} An info chip in the header opens the explanation (it replaced the old full-width banner, which took a line of the projector screen): only drops below 30\% are logged; no hexagon = unknown (good coverage or no vehicle passed), never healthy; outlined hexagons are uncertain; Oct-Nov 2023 and 15 Dec 2023 have no file; white dots are depots; and, recomputed for the current selection, ``16,565 events (0.10\%) have no location'' plus ``a further 3,368,262 events (21.0\%) have no start coordinate and are drawn at their end point''.
+\item No hexagon is drawn where no event was logged: the empty space around the fleet's roads is left as plain basemap. The one-line legend always carries ``no hexagon = unknown'', and no colour of the scale means ``healthy''.
+\item \textbf{Confidence: sparse = outline, not faded fill.} A fill, even a faint one, reads as a low value. Cells below the medium threshold (section 2.4) are drawn as a light outline with \textbf{no fill} (``uncertain''), medium cells with 62\% fill opacity, high cells 90\%. The legend key is ``outline = sparse''; ``Show sparse cells'' (Data quality) removes them.
+\item \textbf{Days without a file}: the KPI ``Days with data'' shows ``334 / 396'' with ``62 without a file: no data, not 0 \textperiodcentered{} 14 partial''; the docked timeline shows them as a hatched ``no data'' band (section 3.4); the daily table holds NaN, not 0.
+\item \textbf{Partial days} (section 2.5) get a second, lighter hatch on every timeline and in the horizon chart, a dotted diagonal in the calendar, and a tooltip with the row count and its share of a typical day of that weekday. Three visual states therefore exist: no file (dark hatch), partial file (light hatch), data.
+\item Depot / stuck-GPS coordinates are excluded from cell counts and drawn as white dots so they cannot be mistaken for dead zones.
+\item \textbf{Start-up.} The dashboard loads about 16 MB of Parquet (cells and daily tables, no raw data) and is ready in about 5 s with warm disk caches on the development machine (12 s on the first start right after a full pipeline run, almost all of it importing Dash / pandas from a cold disk cache; reading our Parquet takes about 0.5 s and the ML outputs add about 0.1 s); hexagon outlines are built once per resolution in a background thread after start.
+\end{itemize}
+
+
+\subsection{Linked views and cross-filtering}
+
+One selection lives in a \texttt{dcc.\allowbreak{}Store} and every view reads it: a \textbf{time range} (hour precision) and a set of \textbf{weekday x hour cells}. The map, the KPI row, both timeline charts, the calendar and the weekday x hour grid are all recomputed from it (\texttt{dashboard/\allowbreak{}query.\allowbreak{}py}, numpy over the precomputed tables above; all five views update in about 60 ms, a first uncached filtered map in 0.1-1.6 s on the development machine, then cached).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_linked.png}
+\caption{Linked views: one time / weekday-hour selection drives the map, KPIs, timelines and calendar.}
+\label{fig:dashboard_linked}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Timeline.} A full-history strip (daily events) is \textbf{docked under the map} and always visible: brushing it sets the range (it replaced the old time-range and hours pills; the current range and, when set, the weekday-hours appear as chips in its header with ``Clear'' buttons). Below the fold, a detail chart with two stacked panels on one shared time axis (no dual axis):
+\begin{itemize}
+\item \textbf{Events per day} (bars) with a \textbf{7-day rolling mean} (\texttt{ROLLING\_\allowbreak{}DAYS}): a trailing mean over the \emph{usable} days of the window (a file and not partial), needing at least 4 of them (\texttt{ROLLING\_\allowbreak{}MIN\_\allowbreak{}DAYS}), otherwise the line has a gap. Missing days are skipped, never averaged in as zeros: the line stops at the Oct-Nov hole and through the December hole. With an hours selection only the selected weekdays count (and the minimum is scaled to them), otherwise every unselected weekday would enter the mean as a zero day. Over the full history the line exists on 323 of 396 days and runs between 40,706 and 63,262 events/day.
+\item \textbf{Mean minutes per event} (line) with the \textbf{p25-p75 band} of event durations (from \texttt{duration\_\allowbreak{}daily} / \texttt{duration\_\allowbreak{}hourly}), which replaced ``outage minutes per day''. Minutes per day = events per day x minutes per event, so that panel mostly repeated the top one: it followed how many vehicles drove (exposure), not how long a drop lasts. Minutes per event does not depend on fleet size. On the usable days the daily mean is 3.27-8.43 min (median 3.54); the median daily band is 0.73-4.31 min, so durations are skewed (the mean sits near p75). With an hours selection the band is hidden for daily bars (quantiles exist for whole days and whole hours only, they cannot be re-aggregated). Brushing either chart sets the range; brushing the detail drills down. The detail is daily, and switches to \textbf{hourly bars when the range is $\leq$ 72 hours} (\texttt{TIMELINE\_\allowbreak{}HOURLY\_\allowbreak{}MAX\_\allowbreak{}HOURS}), so the selection can go down to a single hour (then without the rolling mean, and with the band of each hour). Selections snap outward to whole days (or hours in hourly mode). Friday/Saturday bars are lighter: the weekend dip is shown, not hidden. Screenshot: \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}detail.\allowbreak{}png}.
+\end{itemize}
+\item \textbf{Missing data on the timelines.} Days (or hours) without a file are drawn as \textbf{hatched grey bars}, a separate trace named ``no data'' with its own tooltip (``no data (no file)''); gaps of 5 days or more also get a ``no data'' label (all of Oct-Nov 2023 reads as one labelled hatched block; 2023-12-15 is a single hatched bar). Partial days get a lighter, transparent hatch over their (small) bar, with the tooltip ``partial day: N raw rows, x\% of a typical \textless{}weekday\textgreater{} \textperiodcentered{} left out of baselines and comparisons''.
+\item \textbf{Calendar heatmap.} Days x weeks, Sunday-first rows. The \textbf{default metric is ``vs typical day''}: the day's events divided by the median of the \emph{same weekday} over the \emph{previous 6 weeks} (\texttt{CAL\_\allowbreak{}TYPICAL\_\allowbreak{}WEEKS}; usable days only, at least 3 of them, else ``no baseline''), the same past-only baseline as the surge step (it reuses \texttt{ml\_\allowbreak{}surges.\allowbreak{}weekday\_\allowbreak{}baseline}). It is drawn on the diverging palette of section 3.2, \textbf{centred at x1} on log2 of the ratio and saturating at x0.5 / x2: teal = fewer events than a typical day of that weekday, the dark neutral grey = typical, red-orange = more. Raw events per day mostly show how many vehicles drove (exposure): a Friday has about an eighth of a Sunday's events (8,145 vs 61,942 per file on average, section 1) whatever the network did. Dividing by the same weekday's recent median removes both the weekend effect and slow drift, so the colour says ``unusual for this day of the week''. 278 days have a ratio (the same 278 the surge step scores); 42 usable days have no baseline yet (the first 3 weeks and the weeks after the Oct-Nov gap, dotted outline). The median ratio is 0.999 and p5-p95 is 0.75-1.19; 18 days are at or below x0.8 and 8 at or above x1.25, and the six most extreme on each side are all Fridays or Saturdays (lowest Sat 22 Apr 2023 x0.26, the second day of Eid al-Fitr; highest Fri 15 Sep 2023 x1.50): weekend activity is the least regular. The other metrics (events, outage minutes, mean outage per event) stay available on the sequential scale (\texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}calendar\_\allowbreak{}heat.\allowbreak{}png}, calendar and weekday x hour defaults). Missing days are dark cells with a grey diagonal (``no data: no file for this day (not zero events)'', never on the colour scale, which matters because the diverging middle is itself a dark grey), partial days a light dotted diagonal, and long gaps a ``no data'' label. A brushed range is outlined and the rest dimmed.
+\item \textbf{Weekday x hour.} All 24 hours are labelled. The \textbf{default is each hour's share of that weekday's events} (mean events in the hour / mean events of the weekday, each row sums to 100\%): Friday has about an eighth and Saturday about a third of a Sun-Thu day's events (section 1), so raw counts mostly showed exposure and hid the shape of the weekend. With the row normalisation the shapes can be compared: Sun-Thu peak at 10-11 h (11.4-11.6\% of the day each) with 80.0-80.8\% of events between 08 and 15 h, Saturday is close (73.6\%), and Friday is a different day: 49.0\% in 08-15 h, 31.5\% in 17-21 h, a peak at 18 h (7.7\%) and 10.4\% between 22 and 05 h. The toggle \textbf{``Mean min / event''} shows the average duration of the events starting in each cell, also independent of fleet size: 3.4-3.5 min in working hours, 3.7-3.8 min in the evening and 4.2-5.8 min between 02 and 06 h; by weekday 3.5 min Sun-Thu, 3.78 Saturday, 4.04 Friday. The ``i'' explains the normalisation. Means are over the days with data in the selected range, partial days excluded (they would pull their weekday down); a cell without data is blank. Selecting cells (box or click, shift to add) filters the other views (\texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}heat\_\allowbreak{}dur.\allowbreak{}png}: the minutes-per-event view).
+\item \textbf{Hours filter on the other views.} With a weekday-hour selection the timelines and calendar plot only the selected hours of each day, KPIs and the map count only events starting in those hours.
+\item \textbf{KPIs inside the selection.} Events and outage time, each with its share of the whole-history total (``9.1\% of total'' for a 33-day July-August brush), mean outage per event (with the whole-history 3.5 min next to it), \% anomalous, days with data / days in range. With a segment- or duration-class filter on, events and outage come from the per-hour cell table and so count \textbf{located} events only (the card says so); for example only stationary events in that window: 509,652 events, 3.2\% of the total. A selection that contains no data at all says so (``No data in this selection \ldots{} unknown, not zero events'') and the map draws nothing.
+\item \textbf{Confidence inside a selection.} The thresholds of section 2.4 are kept for events; the distinct-day threshold cannot exceed what the window offers, so it is capped at 30\% (high) / 10\% (medium) of the window's days with data (\texttt{WINDOW\_\allowbreak{}CONF\_\allowbreak{}DAYS\_\allowbreak{}FRAC}). A 1-day window therefore asks for 30 events in the cell that day; short selections show many outlined (sparse) cells, which is the correct reading (thin evidence). Colour-class breaks are recomputed on the selection (the legend says so), hover shows count, outage hours, mean duration, active days and confidence (median/p90 are not available per window).
+\item \textbf{Limits.} Filtered maps go down to r7 at most (r5-r7; an r8/r9 request falls back to r7 with a note). Events are attributed to their start hour/cell; outage minutes (KPI, calendar ``Outage min'') use the hour-split table, so for a one-hour window they include events that started earlier while the event count does not. Minutes per event in the detail chart and the weekday x hour grid use the full duration of the events \emph{starting} in the bucket (\texttt{duration\_\allowbreak{}*} tables), so they are not affected.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_linked_below.png}
+\caption{Views below the fold: detail timeline, calendar heatmap and weekday $\times$ hour grid.}
+\label{fig:dashboard_linked_below}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_detail.png}
+\caption{Detail timeline: events per day with a 7-day mean (missing and partial days skipped), and mean minutes per event with its p25--p75 band.}
+\label{fig:dashboard_time_detail}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_calendar_heat.png}
+\caption{Calendar ``vs typical day'' (diverging, centred at $\times$1) and weekday $\times$ hour as each weekday's hourly shares.}
+\label{fig:dashboard_time_calendar_heat}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_heat_dur.png}
+\caption{Weekday $\times$ hour, mean minutes per event.}
+\label{fig:dashboard_time_heat_dur}
+\end{figure}
+
+
+\subsection{Period comparison (A vs B)}
+
+\begin{itemize}
+\item \textbf{Period B is aligned to A by weekday, not by calendar date} (\texttt{CMP\_\allowbreak{}ALIGN\_\allowbreak{}WEEKDAY}). B's start moves to the nearest day with A's start weekday (at most 3 days; ties go earlier) and B takes A's length, so both periods contain exactly the same weekdays (test \texttt{test\_\allowbreak{}period\_\allowbreak{}b\_\allowbreak{}is\_\allowbreak{}aligned\_\allowbreak{}to\_\allowbreak{}a\_\allowbreak{}by\_\allowbreak{}weekday}); if that would leave the history it shifts by whole weeks. The sidebar says what was done (``B aligned to A by weekday: Wed 28 Feb 2024 $\rightarrow$ Thu 28 Mar 2024 (picked Fri 01 Mar $\rightarrow$ Sat 30 Mar)''), the timeline chips and the calendar outline show the aligned B, and the detail chart overlays A and B on ``day k of the period'', where day k of A and of B are the same weekday, so the weekend dips line up. Why: Friday and Saturday have far fewer vehicles. The default B as picked (Fri 1 - Sat 30 March 2024) holds 10 Friday/Saturday days against 8 in A (Wed 1 - Thu 30 March 2023), and that alone makes B look \textbf{12.2\%} quieter per day (47,977 vs 54,654 events per day with data). Aligned, B (Wed 28 Feb - Thu 28 Mar 2024) has 51,686 events per day: \textbf{-5.4\%}. More than half of the apparent drop was the weekday mix. Partial days are left out of both periods (KPIs, map shares, weekday x hour), so a holiday in one period does not count as a quiet day. Screenshots: \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}compare.\allowbreak{}png} (map and KPIs with the aligned B) and \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}compare.\allowbreak{}png} (the overlay).
+\item \textbf{Why shares.} Raw counts follow fleet activity: even after alignment B has 5.4\% fewer events per day with data than A, so almost every hexagon would look ``better'' in B for reasons that have nothing to do with coverage. Each hexagon is therefore coloured by its \textbf{share of its own period's located events} (cell events / all located events of the period; with the weekday-hour filter applied to both periods) and by \texttt{log2(shareB /\allowbreak{} shareA)}, binned into 7 classes (breaks at $\pm$0.5, $\pm$1, $\pm$2). A uniform change in fleet volume gives exactly 0 everywhere (unit test \texttt{test\_\allowbreak{}compare\_\allowbreak{}shares\_\allowbreak{}are\_\allowbreak{}normalised}). The legend and a (i) tooltip on the legend, the control bar and the map explain this.
+\item \textbf{Small counts.} \texttt{CMP\_\allowbreak{}PSEUDO\_\allowbreak{}EVENTS = 5} events are added to each side before the ratio, and hexagons with fewer than \texttt{CMP\_\allowbreak{}MIN\_\allowbreak{}EVENTS = 30} events in A+B are \textbf{not coloured} (counted in the status line: 653 of 1,769 hexagons at r5 for the default periods); they are unknown, not ``unchanged''. The share map hardly depends on the alignment (546 hexagons beyond x1.4 either way with the aligned B, 555 with B as picked, same 653 not drawn), because shares already divide out the volume; the alignment matters for the per-day KPIs, the weekday x hour change grid and the detail overlay.
+\item \textbf{Reading it.} Share is relative: a hexagon can gain share because the others lost events. It shows where the logged problem moved, not whether absolute coverage improved. The KPI row in this mode shows A and B side by side with the change, using per-day values (events and outage hours per day with data, mean outage per event) so unequal periods stay comparable; for the default periods the mean outage per event is 3.5 min in both (-0.2\%). The weekday x hour grid shows the change in share of the period's events per cell (B - A, percentage points).
+\item \textbf{Choosing the periods.} Two date pickers in the sidebar's ``Compare periods'' section (shown in compare mode), or brush a range on the timeline and press ``A $\leftarrow$ brushed range'' / ``B $\leftarrow$ brushed range''; both periods are outlined on the timelines and the calendar.
+\item \textbf{Palette.} Diverging teal (share fell in B: better) - neutral dark grey (about the same) - red-orange (share rose: worse), section 3.2. ColorBrewer's PRGn had failed our check for its pale middle classes (DeltaE 2.3 between neighbours under tritanopia), and its pale middle would glow on a dark map; here the middle is dark and a bigger change is brighter. The legend reads ``share fell \textperiodcentered{} better'' \ldots{} ``rose \textperiodcentered{} worse''.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_compare.png}
+\caption{Period comparison (A vs B): hexagons coloured by the change in share of the period's events.}
+\label{fig:dashboard_compare}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_compare.png}
+\caption{Compare mode: A and B overlaid by day of period, B aligned to A by weekday.}
+\label{fig:dashboard_time_compare}
+\end{figure}
+
+
+\subsection{Map layers and filters}
+
+\begin{itemize}
+\item \textbf{Layers} (sidebar): hexagons; \emph{mobile\_long} start $\rightarrow$ end lines; anomaly points. They can be combined; with hexagons off only the other layers and the white depot dots remain.
+\item \textbf{Lines.} The 2,057,786 \texttt{mobile\_\allowbreak{}long} segments are far too many to draw, so a fixed random sample of at most 4,000 of those inside the (padded) view is drawn, in neutral grey $\rightarrow$ white by duration (5-10 / 10-20 / 20-30 / 30-60 / \textgreater{} 60 min; longer = brighter and thicker). The legend prints how many exist in view and how many are drawn (in an Algiers-sized view: 437,371 in view, 4,000 drawn), so the density of the lines is never read as the real density. The sample is shuffled once with a fixed seed, so it stays stable while panning. A neutral ramp is deliberate: the inferno fill already uses every warm hue, and lines are not hexagons. The lines follow the time range, hours and duration-class filters.
+\item \textbf{Anomaly points} use \textbf{one marker style, a white ring} (white disc with a dark core), never a colour of the fill scale, so an anomaly can never be read as a value (test \texttt{test\_\allowbreak{}sparse\_\allowbreak{}cells\_\allowbreak{}are\_\allowbreak{}outlines\_\allowbreak{}and\_\allowbreak{}anomalies\_\allowbreak{}one\_\allowbreak{}marker}). The rule that fired is in the hover and the legend's ``?'' popover lists the counts per rule in view; almost all are \texttt{speed\_\allowbreak{}gt\_\allowbreak{}max} (38,860 of 38,866 located), so colouring by rule carried almost no information. They are placed at the event's position, which for a speed anomaly is the suspect one (median start-to-end displacement 337 km, section 2.3): a point shows \emph{where the GPS claimed to be}, not a dead zone. 96.5\% of them (37,507) start between 2023-12-17 and 2023-12-24, i.e. right after the December collection hole (section 2.5).
+\item \textbf{Filters} (sidebar sections Segment class, Duration, Data quality). Segment class (5), duration class (5 + ``no duration''), ``Hide anomalous'' (removes the anomalous class from everything) and ``Show sparse cells'' (off removes the outlined sparse hexagons; the status line then gives the number of hexagons actually drawn). Class filters are applied \emph{before} aggregation: the hexagons are rebuilt from \texttt{cell\_\allowbreak{}hour\_\allowbreak{}r7} so counts, mean duration, colour breaks and confidence all describe only the events that pass the filter. The class filters also apply to the lines, the KPIs, the dead-zone list, the inspector and its event table, and in compare mode to both periods. Timelines and calendar always count every class (the sidebar says so); the stationary-vs-mobile chart shows all classes by definition.
+\item \textbf{Limit.} Like the time filters, class-filtered hexagons go down to r7 at most: r5, r6 and r7 are rebuilt from the r7 per-hour table, and an r8/r9 request falls back to r7 with a note.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_layers.png}
+\caption{Map layers: mobile\_long start$\rightarrow$end lines and rule-based anomaly points.}
+\label{fig:dashboard_layers}
+\end{figure}
+
+
+\subsection{Inspector}
+
+Clicking a hexagon (any resolution), a white depot dot or a row of the dead-zone list opens the inspector, a \textbf{drawer that slides in from the right} over the dead-zone panel (close button, or it stays and follows the filters). The inspected hexagon gets a white outline on the map. The title names the place with the offline geocoder (section 3.9). It follows the current time range, weekday-hours and class filters (in compare mode: periods A and B together) and says so in a scope line.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_inspector.png}
+\caption{Hexagon inspector: numbers, duration histogram, segment classes, anomaly flags and event table.}
+\label{fig:dashboard_inspector}
+\end{figure}
+
+\begin{itemize}
+\item \textbf{Numbers}: events, outage hours, mean / median / p90 duration, distinct active days with first and last date, share of events positioned from their end point, and the cell's \textbf{confidence}: the full-history label with its counts, or, inside a selection, the label recomputed with the window thresholds of section 3.4.
+\item \textbf{Charts}: duration histogram (log axis, 4 bins per decade, dotted lines at the duration-class edges), segment-class breakdown (bars coloured as in the stationary-vs-mobile chart, tooltips explain each class) and the \textbf{anomaly flags} that fired on the cell's events with their meaning (flags are not exclusive).
+\item \textbf{Event table}: all events of the scope ordered by event id, 12 per page, server-side paging (\texttt{dash\_\allowbreak{}table.\allowbreak{}DataTable}, \texttt{page\_\allowbreak{}action="custom"}): the first page and the summary are computed by DuckDB on \texttt{events.\allowbreak{}parquet} when you click (about 1.5 s for a 97,536-event r7 cell, 0.2 s per further page on the development machine). Columns: event id, start, duration, segment class, duration class, start-to-end distance, implied speed, which coordinate positioned it (start or end) and the anomaly flags. Anomalous rows are tinted.
+\item \textbf{Depot explanation.} If the hexagon contains a repeated-coordinate hotspot a warning says so and gives, per coordinate: number of events, number of distinct days, the share with start = end, and the median outage, with the reasoning that a real dead zone does not return the identical coordinate to the metre, with the vehicle stationary, on that many days. Those events are excluded from the numbers on the panel, exactly as from the hexagon colour. Clicking the white dot itself opens the same explanation with that coordinate's own events (e.g. 2,692 events on 92 days, 99.9\% start = end at (6.00764, 33.00792)).
+\item Counts reconcile with the cell tables: for a cell of the full history the inspector's event count, class counts and active days equal the row of \texttt{cells\_\allowbreak{}r7} (tests \texttt{test\_\allowbreak{}inspector\_\allowbreak{}reconciles\_\allowbreak{}with\_\allowbreak{}cell\_\allowbreak{}table}, \texttt{test\_\allowbreak{}inspector\_\allowbreak{}hotspot\_\allowbreak{}explanation\_\allowbreak{}data}).
+\item \textbf{Limit.} The inspector scans \texttt{events.\allowbreak{}parquet}, so it needs the file at run time (the map, KPIs and charts do not); without it clicking shows an error in the callback only.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_depot.png}
+\caption{Depot / stuck-GPS explanation in the inspector.}
+\label{fig:dashboard_depot}
+\end{figure}
+
+
+\subsection{Stationary vs mobile events over time}
+
+The daily 100\% stacked bars were replaced: with 334 thin bars of five colours, a change of a few points was invisible and every partial day made a full-height bar of meaningless shares. Now, following the time and weekday-hour selection (period B in compare mode):
+
+\begin{itemize}
+\item \textbf{(a) One horizontal 100\% bar for the selected period}, labelled with each class's share. Whole history: stationary 35.8\%, mobile \textless{} 5 min 30.0\%, mobile $\geq$ 5 min 12.8\%, unknown 21.1\%, anomalous 0.24\%.
+\item \textbf{(b) Weekly share lines}, one per class (Sunday-first weeks, like the calendar). A week needs at least 4 usable days (\texttt{CLASS\_\allowbreak{}WEEK\_\allowbreak{}MIN\_\allowbreak{}DAYS}; missing and partial days skipped), otherwise it is a gap: 47 of the 57 weeks qualify. The stationary share stays between 32.2\% and 38.8\% per week, with no trend. The anomalous line shows the week of 17 Dec 2023 at 9.6\% (the GPS-jump burst after the December hole, section 3.6). A range too short for two complete weeks switches to the hour-of-day view.
+\item \textbf{(c) Toggle ``By hour of day''}: the share of each class by start hour over the selection. This shows what the daily bars hid: at night the mix changes. Stationary falls from 36.7\% (10-15 h mean) to 17.5\% at 05 h, while mobile \textless{} 5 min rises to 46.0\% at 02 h and mobile $\geq$ 5 min to 21.5\% at 04 h (12.3\% in the day): night drops are mostly vehicles on the move (plausibly long-distance driving), day drops include many parked or slow vehicles.
+\item \textbf{Palette}: three shades of one blue for the ordered movement classes, grey = unknown, red = anomalous (section 3.2).
+\end{itemize}
+
+Shares remove fleet volume: a change in these lines is a change in the \emph{kind} of event, not in how many vehicles drove. Screenshots: \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}classes.\allowbreak{}png} (weekly) and \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}classes\_\allowbreak{}hour.\allowbreak{}png} (by hour of day).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_classes.png}
+\caption{Stationary vs mobile: class mix of the period and weekly share lines.}
+\label{fig:dashboard_time_classes}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_classes_hour.png}
+\caption{Stationary vs mobile by hour of day.}
+\label{fig:dashboard_time_classes_hour}
+\end{figure}
+
+
+\subsection{\texorpdfstring{Layout and the ``Top dead zones'' panel}{Layout and the "Top dead zones" panel}}
+
+\begin{itemize}
+\item \textbf{One screen for the demo (1366 x 768).} Header (title, ``Why are some areas empty?'' chip, Explore / Compare switch), a compact KPI row, then the \textbf{full-height map} between a collapsible \textbf{filter sidebar} (sections Layers, Metric, Segment class, Duration, Data quality, Advanced; the $\equiv$ button hides it and the map widens) and the \textbf{Top dead zones} panel, and the \textbf{docked timeline} under the map. Detail timeline, stationary vs mobile, calendar and weekday x hour follow below the fold. Checked in the browser at 1366 x 768 and at 1366 x 657 (the same screen with the browser's toolbars): the map is about 500 px and 390 px tall respectively (\texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}overview.\allowbreak{}png}).
+\item \textbf{Top dead zones.} The 10 r7 cells ($\sim$1.2 km) with the most outage time among \textbf{high-confidence} cells ($\geq$ 30 events on $\geq$ 10 distinct days; 10,220 of the 25,295 r7 cells), recomputed for the current time range, hours and class filters (compare mode ranks period B). Each row: rank, place name, events, active days, mean duration, total outage hours and a \textbf{sparkline} of weekly outage hours over the full history (DuckDB on \texttt{cell\_\allowbreak{}daily\_\allowbreak{}r7}; weeks without any file are hatched, so the Oct-Nov hole is visible in every row). Clicking a row \textbf{flies the map} to the cell (zoom 9.3, where auto resolution shows r7) and opens it in the inspector.
+\item \textbf{Names} come from an \textbf{offline} nearest-town lookup (\texttt{dashboard/\allowbreak{}geo.\allowbreak{}py}): a hand-made list of 90 places (the 58 wilaya capitals plus large towns and Algiers districts) with approximate centres, haversine distance and compass direction, e.g. ``2 km W of Algiers'' (within 2 km the town name alone). Road names would need a road network, which is not in the data, so rows are named by town only.
+\item \textbf{What the list shows, honestly.} Over the full history the list is Bab Ezzouar (5,923 h, 130,116 events on 329 days), Algiers centre (5,518 h), Oran (5,306 h), B\'eja\"ia (5,112 h), Mohammadia, 2 km W of Algiers, Biskra, El Harrach, S\'etif and Bir Mourad Ra\"is (4,360 h). Total outage follows traffic, so big-city cells rank first; the mean durations of these cells (2 min 15 s to 4 min 05 s) are ordinary. The panel's (i) says so and points to ``Events per active day'' and the inspector to separate busy from bad.
+\item \textbf{Basemap.} Carto Dark Matter (no API key) shows roads faintly and its own place labels once zoomed in; at national zoom (\textless{} 7) the dashboard adds labels for 24 major cities from the same offline list.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_overview.png}
+\caption{The demo screen at 1366 $\times$ 768: KPI row, map, filter sidebar, Top dead zones and docked timeline.}
+\label{fig:dashboard_overview}
+\end{figure}
+
+
+\subsection{Interaction details and accessibility}
+
+\begin{itemize}
+\item \textbf{Typography:} two font weights only (400 / 600, also enforced inside Plotly's SVG text), tabular numbers everywhere so KPI digits do not jump.
+\item \textbf{Keyboard:} every control is a native element (radio / checkbox inputs inside the pills, buttons, \texttt{\textless{}details\textgreater{}} for the sidebar sections and the popovers), with a visible amber focus ring; info icons are focusable and show their text on focus as well as on hover.
+\item \textbf{Loading states:} a thin animated bar on top of the map while a map update runs (it reads Dash's \texttt{data-\allowbreak{}dash-\allowbreak{}is-\allowbreak{}loading} attribute), and spinners in the dead-zone list and the inspector.
+\item \textbf{Transitions:} the sidebar and the inspector drawer slide (0.25-0.28 s); all motion is switched off when the OS asks for reduced motion.
+\end{itemize}
+
+
+\subsection{Top dead zones over time (horizon chart)}
+
+A new card below the fold: one row per cell of the ``Top dead zones'' list (the 10 high-confidence r7 cells of section 3.9, same selection and filters, period B in compare mode), named by the nearest town of the offline list (road names would need a road network, which the data do not have). Each day is the cell's events divided by \textbf{the cell's own median daily events} (median over the usable days of the full history; a day with a file and no event counts as 0), as a \textbf{horizon chart}: log2 of the ratio is folded into 2 bands of one log2 unit per side (\texttt{HORIZON\_\allowbreak{}BANDS}), all drawn upward from the row's baseline, red-orange = more events than usual for that cell, teal = fewer, the brighter band = beyond x2 (x1/2), saturating at x4 (x1/4). Ten rows of a year of days fit in 340 px, and each cell is compared with itself, so a busy Algiers cell and a smaller Biskra cell are on the same scale. Missing days are hatched, partial days lightly hatched (both left out of the median). Hovering a day gives the events, the cell's median and the ratio; \textbf{clicking a row flies the map to the cell and opens it in the inspector} (same path as the dead-zone list). Screenshots: \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}horizon.\allowbreak{}png}, and \texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}time\_\allowbreak{}horizon\_\allowbreak{}click.\allowbreak{}png} after clicking the first row (Bab Ezzouar).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_horizon.png}
+\caption{Top dead zones over time: daily events relative to each cell's own median (horizon chart).}
+\label{fig:dashboard_time_horizon}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_time_horizon_click.png}
+\caption{After clicking the first horizon row: the map flies to Bab Ezzouar and the inspector opens.}
+\label{fig:dashboard_time_horizon_click}
+\end{figure}
+
+What it shows, honestly: the strongest pattern is fleet activity. In all ten cells Fridays and Saturdays sit at about x0.25-0.30 of the cell's median (median over those days), and 69.5-100\% of them are below x1/2, while Sun-Thu days sit at x1.08-1.15 and never reach x2 (at most 0.4\% of days, in one cell). Each cell's own median therefore removes the size of the cell but not the weekly rhythm of the fleet, which is why the Fri/Sat teal stripes appear in every row and the ``i'' says they mean fewer vehicles, not better coverage. A break in a row's pattern (a run of red-orange on working days, or a teal run that is not a weekend) is the signal to look for. A variant relative to each cell's same-weekday median would remove the stripes, as the calendar does fleet-wide; it was not implemented here because the brief asked for the cell's own median.
+
+
+\subsection{Why the time views changed: exposure bias}
+
+Every event is logged by a vehicle of one fleet, so the raw number of events in any time bucket is (number of vehicles driving) x (chance that one of them drops below 30\%). The first factor, exposure, dominates: Friday has about an eighth of a Sunday's events and Saturday about a third, holidays and the December hole look like ``perfect coverage'', and two periods with a different number of weekend days differ by 12\% for no network reason (section 3.5). The time views were therefore reworked so that each one either divides exposure out or says plainly that it does not:
+
+\begin{itemize}
+\item the detail chart keeps raw events per day (to show the activity, with a 7-day mean that skips missing and partial days) but its second panel is now \textbf{minutes per event}, which does not scale with the fleet;
+\item the calendar defaults to \textbf{``vs typical day''} (each day against the same weekday's recent median);
+\item the weekday x hour grid defaults to \textbf{each weekday's own hourly shares} and offers \textbf{minutes per event};
+\item the stationary vs mobile view shows \textbf{shares} only, per week or per hour of day;
+\item compare mode aligns B to A \textbf{by weekday} and compares \textbf{shares};
+\item \textbf{partial days} (holidays, near-empty files) are shown but never used as a reference in any baseline or comparison, and the surge step neither scores them nor uses them (section 4.1);
+\item the horizon chart compares each cell with \textbf{itself}, and states that its weekend stripes are exposure.
+\end{itemize}
+
+None of these normalisations recovers the actual number of vehicles (there is no vehicle id): they remove the known calendar and fleet-size effects, not unknown route changes.
+
+
+\section{Predictive analytics}
+
+All models run offline in the pipeline (\texttt{src/\allowbreak{}ml\_\allowbreak{}*.\allowbreak{}py}, chained by \texttt{python run\_\allowbreak{}all.\allowbreak{}py}) and write Parquet to \texttt{data/\allowbreak{}processed/\allowbreak{}}; the dashboard only reads those files. Every model output in the UI is labelled \textbf{``model estimate''} and has a ``?'' explanation. Thresholds and parameters are in \texttt{src/\allowbreak{}config.\allowbreak{}py}, seeds are fixed, splits are by time only, and days without a file stay NaN everywhere (features, targets, baselines).
+
+\textbf{The key limit, true for every model below:} the data are weak-signal events reported by one fleet. The models learn where and when \emph{this fleet reports} signal drops, which mixes network quality with where the vehicles drive, how many are on the road and how their trackers behave. None of them measures true network coverage.
+
+
+\subsection{\texorpdfstring{Duration surges (\texttt{src/\allowbreak{}ml\_\allowbreak{}surges.\allowbreak{}py} $\rightarrow$ \texttt{surges.\allowbreak{}parquet})}{Duration surges (src/ml\_surges.py to surges.parquet)}}
+
+\textbf{Question:} on which days was the total outage time abnormally high?
+
+\textbf{Method.} Two daily series from \texttt{daily.\allowbreak{}parquet}: total outage minutes and event count (days without a file = NaN). For each day the \emph{expected} value is the median of the same weekday over the previous 6 weeks (d-7 \ldots{} d-42), ignoring days without a file and requiring at least 3 valid values; otherwise the day gets no expectation. The spread is the MAD of the same values, and robust z = (actual - expected) / (1.4826 x MAD), with the MAD floored at 5\% of the median so a flat history cannot give an infinite z. A day is a surge when z \textgreater{} 3. The same z is computed for the event count and for minutes per event; the surge type is ``more events'', ``longer events'' or ``both'' depending on which of the two is above z = 2 (if neither is, the larger one). Only past days enter a day's baseline (test \texttt{test\_\allowbreak{}no\_\allowbreak{}leakage\_\allowbreak{}future\_\allowbreak{}values\_\allowbreak{}do\_\allowbreak{}not\_\allowbreak{}change\_\allowbreak{}past\_\allowbreak{}baseline}).
+
+\textbf{Why weekday-aware.} Friday and Saturday have far fewer vehicles (section 2.5): a median Saturday has about a third of a weekday's events. A baseline that mixed weekdays would mark every Sunday as a surge and every Friday as a drop. Only the same weekday is a fair reference.
+
+\textbf{Partial days.} Holidays and the near-empty files of 9-16 Dec 2023 (section 1) would poison the baseline: in a first run, Saturday 23 Dec 2023 came out as a +1,386\% ``surge'' (z = 13.6) only because its reference Saturdays were the broken 9 and 16 Dec. The 14 \textbf{partial days} of section 2.5 (a file with fewer than 20\% of the typical raw rows of its weekday: 1 May, 28-29 Jun, 5 and 19 Jul, 28 Sep, 9-14 and 16 Dec 2023, 1 Jan 2024) are \textbf{neither used as reference days nor scored}: a score on a near-empty file only says ``this file is nearly empty''. The flag is a screen on file completeness, like \texttt{has\_\allowbreak{}file}, computed by the same function as the dashboard's (\texttt{src.\allowbreak{}time\_\allowbreak{}stats.\allowbreak{}day\_\allowbreak{}quality}), not a model input. (A first version only excluded these days as references and still scored them; the change is listed under Result.)
+
+\textbf{Result.} 334 days have a file; 14 are partial and 278 get an expectation (the other 42 lack 3 usable same-weekday days in the previous 6 weeks: the first 3 weeks of data and the weeks after the Oct-Nov gap). \textbf{4 days are surges}, all of type ``more events'':
+
+\begin{center}\small
+\begin{adjustbox}{max width=\linewidth}
+\begin{tabular}{llllllllll}
+\toprule
+date & day & outage h & expected h & above & z & surge & events (actual / expected) & min per event (actual / expected) & type \\
+\midrule
+2023-09-09 & Sat & 1,725 & 1,276 & +35\% & 4.7 & yes & 25,751 / 19,810 & 4.0 / 3.9 & more events \\
+2024-02-16 & Fri & 770 & 542 & +42\% & 3.3 & yes & 11,754 / 8,288 & 3.9 / 3.8 & more events \\
+2023-06-16 & Fri & 621 & 502 & +24\% & 3.2 & yes & 8,993 / 7,532 & 4.1 / 4.0 & more events \\
+2024-02-24 & Sat & 1,986 & 1,619 & +23\% & 3.1 & yes & 30,190 / 26,635 & 3.9 / 3.6 & more events \\
+2023-05-06 & Sat & 1,426 & 1,155 & +23\% & 2.9 & no & 22,856 / 19,657 & 3.7 / 3.6 & - \\
+2023-05-05 & Fri & 498 & 371 & +34\% & 2.8 & no & 7,695 / 5,952 & 3.9 / 3.8 & - \\
+2023-06-02 & Fri & 580 & 480 & +21\% & 2.8 & no & 8,397 / 7,141 & 4.1 / 3.9 & - \\
+2023-09-16 & Sat & 1,657 & 1,335 & +24\% & 2.6 & no & 25,875 / 20,638 & 3.8 / 3.9 & - \\
+2023-09-15 & Fri & 728 & 508 & +43\% & 2.5 & no & 10,044 / 6,687 & 4.3 / 4.4 & - \\
+2024-01-27 & Sat & 1,676 & 1,429 & +17\% & 2.3 & no & 28,344 / 23,231 & 3.5 / 3.6 & - \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{center}
+
+(The 10 highest z among the 278 scored days.)
+
+\textbf{What changed when partial days were excluded from detection} (rerun of the surge step, compared with the previous output): the 4 surges and their values are identical, and no other day's expectation or z changed (partial days were already never a reference). 7 days are no longer scored: the 7 holidays that had a baseline (1 May, 28-29 Jun, 5 and 19 Jul, 28 Sep 2023, 1 Jan 2024, z between -12.5 and -10.6); the December partial days had no baseline anyway. Scored days go from 285 to 278 and days with z \textless{} -3 from 15 to 8.
+
+\textbf{Reading.} All ten are Fridays or Saturdays, and in all of them minutes per event stays within 0.3 min of normal: the extra outage time comes from \textbf{more vehicles on the road on a weekend}, not from longer drops. Fleet-wide, minutes per event is very stable (about 3.5-4.5 min). Its highest robust z is 4.8 (Fri 30 Jun 2023, the day after the Eid al-Adha holidays of 28-29 Jun), a day whose \emph{total} was below normal (z = -2.4), so it is not a surge in outage time. On the low side, 8 scored days have z \textless{} -3 (all Fridays or Saturdays, e.g. Sat 22 Apr 2023, z = -6.9, the second day of Eid al-Fitr); before partial days were excluded there were 15, the other 7 being holidays.
+
+\textbf{Dashboard.} Pink triangle markers above the timeline bars, with a legend key and a ``?'' popover in the timeline header. The tooltip shows actual vs expected hours, \% above, z and the driver. Clicking a marker sets the time filter to that day, so the map, KPIs and dead-zone list show where it happened (\texttt{docs/\allowbreak{}figures/\allowbreak{}dashboard\_\allowbreak{}surges.\allowbreak{}png}: 9 Sep 2023, 25,751 events, 1,725 h; \texttt{dashboard\_\allowbreak{}surge\_\allowbreak{}hover.\allowbreak{}png}: the tooltip).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_surges.png}
+\caption{Duration surges on the timeline (model estimate); here 9 Sep 2023 is selected.}
+\label{fig:dashboard_surges}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_surge_hover.png}
+\caption{Surge tooltip: actual vs expected hours, \% above, z and driver.}
+\label{fig:dashboard_surge_hover}
+\end{figure}
+
+\textbf{Limits.} (1) Fleet-wide only: a surge in one region is diluted by the national total. (2) Because the counts follow fleet activity, a surge here mostly means ``more driving'', which the ``driver'' column makes explicit. (3) 49 days with a file have no expectation. (4) The 6-week window adapts to slow seasonal change, but it also absorbs it: a gradual deterioration over months would not show up as a surge.
+
+
+\subsection{\texorpdfstring{Anomaly scoring (\texttt{src/\allowbreak{}ml\_\allowbreak{}anomaly.\allowbreak{}py} $\rightarrow$ \texttt{event\_\allowbreak{}scores.\allowbreak{}parquet}, \texttt{anomaly\_\allowbreak{}points.\allowbreak{}parquet})}{Anomaly scoring (src/ml\_anomaly.py to event\_scores.parquet, anomaly\_points.parquet)}}
+
+\textbf{Question:} which events look unlike the others, beyond what the hand-written rules (section 2.3) catch?
+
+\textbf{Features (per event, no other event's time order involved).} log1p(duration), log1p(start$\rightarrow$end displacement), implied speed clipped at the training sample's p99.9 (12,450 km/h), \textbar{}TotalDuration - (end - start)\textbar{} in seconds, hour of day as sin/cos, weekday, movement class one-hot, log1p(events in the event's r7 cell over the whole history). The movement class is \textbf{recomputed} from displacement and duration (stationary \textless{} 250 m, brief \textless{} 5 min, long) instead of read from \texttt{segment\_\allowbreak{}class}, because \texttt{segment\_\allowbreak{}class = "anomalous"} \emph{is} the rule-based flag: feeding it to the model would make the comparison with the rules circular (test \texttt{test\_\allowbreak{}features\_\allowbreak{}do\_\allowbreak{}not\_\allowbreak{}use\_\allowbreak{}rule\_\allowbreak{}based\_\allowbreak{}class}). The duration mismatch is non-zero for only 3 events: it is kept as asked, but it carries almost no information.
+
+\textbf{Two models.} 12,709,568 events have both coordinates (spatial model, 11 features); 3,403,276 have one or none (non-spatial model: duration, mismatch, hour, weekday). One model with imputed spatial values would learn that ``no coordinate'' is itself rare, and every unlocated event would score high for that reason alone. Two models compare each event with events that carry the same information. 107 events without a TotalDuration are not scored.
+
+\textbf{Model.} IsolationForest (200 trees, \texttt{contamination="auto"}, \texttt{random\_\allowbreak{}state=42}), each trained on 500,000 random analysis-set events (no duplicates, no depot hotspots), then applied to all 16,112,844 scorable events in 1M-row chunks (about 7 minutes in total). \textbf{Score rescaling:} the raw IsolationForest score s = 2\textasciicircum{}(-E[h]/c(n)) is in (0, 1), but two forests on different feature spaces do not share a scale. In a first run on raw scores, the 5-feature model held 21\% of the events but 44\% of the top 1\% (70,507 of 161,129), and the 20 highest scores were all 2-6 s events around midnight. \texttt{anomaly\_\allowbreak{}score} is therefore the \textbf{percentile rank of the raw score within the event's model} (0.99 = more unusual than 99\% of comparable events); the raw score is kept as \texttt{if\_\allowbreak{}score}. ``Top 1\%'' is 1\% of each model: 127,096 spatial + 34,032 non-spatial events.
+
+\textbf{Main reason.} For each event, the continuous feature farthest from the training median in robust z units (\textbar{}x - median\textbar{} / (1.4826 MAD)), shown with its direction (for example ``cell density $\uparrow$''). Among the top 1\%: implied speed 105,269, duration 36,355, cell density 16,767, displacement 2,737.
+
+\paragraph{Validation (no labels exist).}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item \emph{Overlap with the rules:} 25,931 of the 161,128 top-1\% events carry a rule-based flag: \textbf{16.1\%}. The rules flag only 39,012 events (0.24\%), so at most 24.2\% of the top 1\% \emph{could} be rule-flagged. Seen from the rules side, \textbf{66.5\%} of the rule-flagged events are in the top 1\%. Almost all rule-flagged events have both coordinates (38,998 of 39,012). In the spatial model alone, 25,931 of its 127,096 top events (20.4\%) are rule-flagged, out of a possible 30.7\%.
+\item \emph{Top 20} (\texttt{docs/\allowbreak{}anomaly\_\allowbreak{}top20.\allowbreak{}md}, each with its features and a generated one-line explanation): 16 are GPS jumps of 29-106 km in 4-14 s (22,000-95,000 km/h), all also caught by the speed rule. Many are on 20-24 Dec 2023, right after the December collection hole (section 3.6). The other 4 are 3-5 s non-spatial events late on Sunday evenings.
+\item \emph{What the rules miss:} the 135,197 top-1\% events without a rule flag are not errors but \textbf{rare situations}. In the spatial model they are long mobile drops at highway speed (median 14 km, 9 min, 96 km/h for the ``implied speed'' group). They happen at night far more often than usual: about a quarter of them start between 22:00 and 05:00 (24\% to 48\% depending on the main reason), against 1.6\% of all events. In the non-spatial model, 61\% of them are at night. The model reports what is rare in this fleet's logs, and night driving is rare.
+\item \emph{Score distribution} (\texttt{docs/\allowbreak{}figures/\allowbreak{}anomaly\_\allowbreak{}score\_\allowbreak{}dist.\allowbreak{}png}): raw score per model, with the rule-flagged events overlaid. In the spatial model the rule-flagged events sit almost entirely in the upper tail, which is the behaviour expected from a detector that sees speed and displacement.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{anomaly_score_dist.png}
+\caption{Raw IsolationForest score per model, with rule-flagged events overlaid.}
+\label{fig:anomaly_score_dist}
+\end{figure}
+
+\paragraph{Dashboard.}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item \textbf{Map layer} ``Anomaly scores (model)'': top-scored located events coloured by score class (top 1\% / 0.5\% / 0.1\% / 0.01\%). The palette is indigo $\rightarrow$ aqua (\texttt{\#5b4fd9 \#3b8fe8 \#22c3d6 \#86f0e0}), deliberately outside the inferno map scale and the white of the rule-based rings. Adjacent classes are at least $\Delta$E 11.4 apart under every colour-vision simulation, and every colour is at least 12.0 from every inferno class (\texttt{dashboard/\allowbreak{}viz.\allowbreak{}delta\_\allowbreak{}e}).
+\item \textbf{Slider} ``show events with anomaly score above'': a native, keyboard-usable control.
+\item \textbf{Hover:} score, percentile, date and time, main reason with direction, duration, displacement and speed, and the rule flag if any.
+\item \textbf{Inspector:} mean and max score of the events in scope, how many are in the top 1\% (Biskra: 259 of 68,078, 0.4\%), and a score and main-reason column in the events table.
+\item \textbf{Sidebar card:} ``Top 1\% that rule-based flags also caught: 16.1\%'', with a ``?'' explanation.
+\item Per-cell \texttt{anomaly\_\allowbreak{}score\_\allowbreak{}mean} / \texttt{anomaly\_\allowbreak{}score\_\allowbreak{}max} are added to \texttt{cells\_\allowbreak{}r5.\allowbreak{}.\allowbreak{}r9.\allowbreak{}parquet}.
+\item Screenshots: \texttt{dashboard\_\allowbreak{}anomaly\_\allowbreak{}scores.\allowbreak{}png}, \texttt{dashboard\_\allowbreak{}anomaly\_\allowbreak{}inspector.\allowbreak{}png}.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_anomaly_scores.png}
+\caption{Map layer ``Anomaly scores (model)'' with the score slider.}
+\label{fig:dashboard_anomaly_scores}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_anomaly_inspector.png}
+\caption{Inspector with anomaly-score summary and score / main-reason columns.}
+\label{fig:dashboard_anomaly_inspector}
+\end{figure}
+
+\textbf{Limits.} (1) Unusual is not wrong: most of the top 1\% are plausible events in rare conditions (night, long fast drops, quiet cells). (2) The weekday is fed as a number 0-6, as asked; it is an ordinal stand-in for a categorical variable. (3) Cell density uses the whole history: fine for describing the data, not for real-time detection. (4) No ground truth: the overlap with the rules shows the model recovers the known GPS errors, nothing more.
+
+
+\subsection{\texorpdfstring{Hotspot forecasting (\texttt{src/\allowbreak{}ml\_\allowbreak{}forecast.\allowbreak{}py} $\rightarrow$ \texttt{forecast.\allowbreak{}parquet}, \texttt{forecast\_\allowbreak{}metrics.\allowbreak{}json})}{Hotspot forecasting (src/ml\_forecast.py to forecast.parquet, forecast\_metrics.json)}}
+
+\textbf{Question:} tomorrow, in which cells will the fleet log the largest part of its signal drops?
+
+\textbf{Table.} H3 r6 cells ($\sim$3.2 km), the parents of the r7 cells of \texttt{cell\_\allowbreak{}daily\_\allowbreak{}r7.\allowbreak{}parquet}. A cell enters the panel with at least 30 active days \textbf{in the training period} (so the test period cannot decide who is in the panel): 3,417 of 7,842 cells, holding 99.2\% of located events. One row per (cell, target day) for every day with a file; days without a file are never a target and are NaN in every feature.
+
+\textbf{Target.} The cell's \textbf{share of the day's located events} (in \%). The share removes fleet activity: a Friday with 8,000 events and a Sunday with 68,000 are on the same scale, and a weekend can never look like a ``cold'' day everywhere. Raw next-day events and outage minutes are kept for display; \texttt{predicted\_\allowbreak{}events} = predicted share $\times$ the expected day total (median of the same weekday over the last 6 weeks), labelled as an estimate.
+
+\textbf{Features (all from days before the target day).} Share lags 1, 2, 7; rolling mean over 7 and 28 days and rolling std over 7 days (NaN-aware, needing at least 3 and 7 days with a file); days since the cell's last event; weekday, weekend (Fri/Sat), Ramadan (2023-03-23 $\rightarrow$ 04-21, 2024-03-11 $\rightarrow$ 04-09), Algerian public holidays. The holiday list is in \texttt{src/\allowbreak{}config.\allowbreak{}py}; each date was checked against the data, where the weekday holidays have an activity index of 0.06-0.23. Two neighbour features: mean of the 6 neighbours (h3 \texttt{grid\_\allowbreak{}disk} k=1) of lag 1 and of the 7-day mean, with a never-seen neighbour counted as 0 on days with a file. A cell profile computed on \textbf{training days only}: stationary share, mean duration, active days, log events. Leakage is tested: changing day t and every later day leaves all features of day t unchanged (\texttt{test\_\allowbreak{}features\_\allowbreak{}never\_\allowbreak{}look\_\allowbreak{}at\_\allowbreak{}the\_\allowbreak{}target\_\allowbreak{}day\_\allowbreak{}or\_\allowbreak{}later}).
+
+\paragraph{Model and split.}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item \textbf{Training:} 2023-03-08 $\rightarrow$ 2024-01-03, 820,080 rows. The first week has no lag 7 and is skipped.
+\item \textbf{Validation:} 2024-01-04 $\rightarrow$ 01-31 (95,676 rows), used for early stopping. The model is then refit on the whole training period with the best number of trees.
+\item \textbf{Test:} 2024-02-01 $\rightarrow$ 2024-03-30 (59 days, 201,603 cell-days). Both baselines exist on every test row.
+\item \textbf{Models:} LightGBM regressor (learning rate 0.03, 63 leaves, seed 42; 286 trees after early stopping), plus two quantile models (alpha 0.1 and 0.9; 1,367 and 1,027 trees) for the p10-p90 band.
+\end{itemize}
+
+\textbf{Test results} (share in percentage points; precision@k = mean over days of \textbar{}predicted top k $\cap$ actual top k\textbar{} / k):
+
+\begin{center}\small
+\begin{adjustbox}{max width=\linewidth}
+\begin{tabular}{lllll}
+\toprule
+ & MAE & RMSE & precision@20 & precision@50 \\
+\midrule
+\textbf{LightGBM} & \textbf{0.0104} & \textbf{0.0409} & \textbf{0.795} & \textbf{0.869} \\
+same weekday last week & 0.0118 & 0.0445 & 0.755 & 0.838 \\
+7-day rolling mean & 0.0120 & 0.0489 & 0.743 & 0.813 \\
+\bottomrule
+\end{tabular}
+\end{adjustbox}
+\end{center}
+
+The model beats both baselines on every metric: \textbf{MAE -12.0\%} against the better baseline (same weekday last week), on average 0.8 more of the day's 20 busiest cells found each day (0.795 vs 0.755 of 20). The gain is real but modest: a cell's recent history already explains most of tomorrow. The p10-p90 band contains the actual value on 84.0\% of test cell-days (nominal 80\%), so it is slightly too wide.
+
+\textbf{Feature importance} (\texttt{docs/\allowbreak{}figures/\allowbreak{}forecast\_\allowbreak{}feature\_\allowbreak{}importance.\allowbreak{}png}, share of total gain): cell size in the training period (\texttt{prof\_\allowbreak{}log\_\allowbreak{}events}) 30.9\%, 7-day mean 20.2\%, lag 1 14.2\%, lag 7 6.8\%, the two neighbour features 5.5\% and 5.3\%. The calendar flags are almost unused (weekday 1.2\%, weekend 0.3\%, holiday 0.2\%, Ramadan 0.0\%): on the \emph{share} scale, weekends and holidays have already been divided out, which is the point of the target. Ramadan appears only once in the training period (2023).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.72\linewidth,height=0.42\textheight,keepaspectratio]{forecast_feature_importance.png}
+\caption{LightGBM feature importance (share of total gain).}
+\label{fig:forecast_feature_importance}
+\end{figure}
+
+\textbf{Next 7 days (2024-03-31 $\rightarrow$ 04-06), recursive.} One model, applied day by day: the predicted share of day 1 is written into the history as if observed, and day 2 is predicted from it, and so on. Cells outside the panel keep their last-28-day mean (they only matter as neighbours). The alternative, a direct strategy, would need one model per horizon and shifted features. Recursion is simpler, but errors compound with the horizon, so the far end of the week is less reliable. Predictions are not forced to sum to 100\%: the daily sum over the panel is 99.8-105.5\% in the forecast week, against 99.1-99.7\% for the actual shares in the last test days.
+
+\paragraph{Dashboard.}\mbox{}\\[-2pt]
+
+\begin{itemize}
+\item \textbf{Map layer} ``Predicted hotspots (model)'': replaces the hexagons with the r6 forecast of the day picked in the sidebar. Same inferno classes as the main map, on one log scale for the 7 days; sparse cells and cells outside the panel are not drawn (``no hexagon = not forecast'').
+\item \textbf{``Model performance'' card:} -12\% MAE vs the best baseline, precision@20 0.79 (baseline 0.76), test period, and a ``?'' with the full table.
+\item \textbf{``Top 10 predicted hotspots, next 7 days'':} mean predicted share, named by nearest town. Clicking a row flies to the cell and opens the inspector. The list is led by Algiers cells (2 km W of Algiers 3.66\%, Bab Ezzouar 2.62\%), then 3 km NE of Illizi (1.57\%), Oran and near Constantine.
+\item \textbf{Inspector:} actual vs predicted share with the p10-p90 band over the test period and the forecast week, for the r6 cell containing the inspected hexagon.
+\item Screenshots: \texttt{dashboard\_\allowbreak{}forecast.\allowbreak{}png}, \texttt{dashboard\_\allowbreak{}forecast\_\allowbreak{}inspector.\allowbreak{}png} (Illizi: the model follows the weekend peaks, when this remote cell's share of a smaller day rises).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_forecast.png}
+\caption{Map layer ``Predicted hotspots (model)'' with the model performance card and top 10 list.}
+\label{fig:dashboard_forecast}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth,height=0.42\textheight,keepaspectratio]{dashboard_forecast_inspector.png}
+\caption{Inspector: actual vs predicted share with the p10--p90 band (Illizi).}
+\label{fig:dashboard_forecast_inspector}
+\end{figure}
+
+\textbf{Limits.} (1) ``Hotspot'' means where \emph{this fleet} will log the most drops. That follows where it drives (the top 10 is mostly central Algiers), not where the network is weakest. Section 3.9's dead-zone ranking has the same caveat. (2) One test window (Feb-Mar 2024), which includes part of Ramadan. (3) The October-November gap removes 2 months of history, and the training period has only one Ramadan. (4) The 7-day forecast is recursive and has no actuals to check it against.
+
+
+\subsection{Side fix found while building 4.3}
+
+Inspecting an r6 or r8 hexagon (the map's auto resolution at mid zooms) failed, because \texttt{events.\allowbreak{}parquet} stores only r5/r7/r9 cells. The inspector now selects such a cell through its r9 children, exactly how \texttt{src/\allowbreak{}aggregate.\allowbreak{}py} derived it (parent of the event's r9 cell). It returns the same count as the cell table (573,131 events for the busiest r6 cell; test \texttt{test\_\allowbreak{}inspector\_\allowbreak{}selects\_\allowbreak{}derived\_\allowbreak{}resolutions\_\allowbreak{}through\_\allowbreak{}children}).
+
+
+\subsection{\texorpdfstring{Model explanations (\texttt{src/\allowbreak{}explain.\allowbreak{}py}, \texttt{src/\allowbreak{}ml\_\allowbreak{}explain.\allowbreak{}py}, \texttt{src/\allowbreak{}ml\_\allowbreak{}forecast.\allowbreak{}py})}{Model explanations (src/explain.py, src/ml\_explain.py, src/ml\_forecast.py)}}
+
+Every explanation is a \textbf{model explanation of the model estimate}: it says which inputs moved the model, never what causes a network failure.
+
+\begin{itemize}
+\item \textbf{Surges} need no extra model: outage = events x minutes per event, and each factor has its own z-score (section 4.1). 9 Sep 2023: +35.2\% outage = +30.0\% events (z = 4.0) and +2.5\% minutes per event (z = 0.3). The other three surges: +41.8\% / +2.3\% (16 Feb 2024), +19.4\% / +4.4\% (16 Jun 2023), +13.3\% / +8.6\% (24 Feb 2024); all ``more events''.
+\item \textbf{Anomaly scores} (\texttt{python -\allowbreak{}m src.\allowbreak{}ml\_\allowbreak{}explain} $\rightarrow$ \texttt{anomaly\_\allowbreak{}explain.\allowbreak{}parquet}, \texttt{anomaly\_\allowbreak{}explain.\allowbreak{}json}, \texttt{docs/\allowbreak{}figures/\allowbreak{}anomaly\_\allowbreak{}reasons\_\allowbreak{}top1.\allowbreak{}png}; 46 s, no rescoring): for each of the 161,128 top-1\% events, the 3 features farthest from the training median in robust z units. The medians come from the same seeded training sample as \texttt{src.\allowbreak{}ml\_\allowbreak{}anomaly}; the first reason equals the stored main reason for 100\% of the events (asserted). Main reasons: implied speed 105,269, duration 36,355, cell density 16,767, displacement 2,737. In the spatial model 58.2\% of the top events have a second reason beyond 3 robust deviations (non-spatial model: 0\%; its second explainable feature, the duration mismatch, is zero for all but 3 events). Most frequent pairs: implied speed + cell density 53,689, implied speed + displacement 50,316, duration + duration mismatch 34,032. In the top 0.1\%, 75.3\% of the events whose main reason is implied speed carry no rule flag (8,475 of 11,259); for the other main reasons none does.
+\item \textbf{Forecast} (\texttt{forecast\_\allowbreak{}contrib.\allowbreak{}parquet}, 225,522 rows = every test and forecast row of \texttt{forecast.\allowbreak{}parquet}; \texttt{docs/\allowbreak{}figures/\allowbreak{}forecast\_\allowbreak{}contrib\_\allowbreak{}global.\allowbreak{}png}): LightGBM's built-in TreeSHAP (\texttt{predict(.\allowbreak{}.\allowbreak{}.\allowbreak{}, pred\_\allowbreak{}contrib=True)}), one contribution per feature plus a bias of 0.029\% (the model's average output), in percentage points of share. The sum equals the raw prediction to 1.2e-14 on the test rows (asserted in the step; \texttt{tests/\allowbreak{}test\_\allowbreak{}explain.\allowbreak{}py} checks it on a toy model and on the saved file, where \texttt{predicted} = max(raw, 0)). Global, mean \textbar{}contribution\textbar{} on the 201,603 test rows: cell size in training 39.5\% of the total, share yesterday 13.2\%, 7-day mean 13.0\%, same weekday last week 8.0\%, 28-day mean 6.9\%, the four calendar flags together 2.1\%. Gain importance agrees on the top four; it ranks the neighbours' share yesterday higher (5th, 5.5\% of gain, vs 9th, 2.1\% of contributions) and the 28-day mean lower (8th, 3.7\%, vs 5th, 6.9\%). Local: the inspector's ``Why this forecast'' averages the contributions of a cell over the 7 forecast days and prints the three largest; for the top 10 predicted hotspots the first is always the cell size (+0.52 to +1.20 pp), then recent shares; the exception is 3 km NE of Illizi, where a near-silent neighbourhood (neighbours' 7-day mean share 0.01\%) adds +0.37 pp. Computing the contributions adds about 5 minutes to the step (723 s in that run, against 283 s); the forecast itself is unchanged (\texttt{forecast.\allowbreak{}parquet} identical to the previous run).
+\end{itemize}
+
+
+\subsection{Reproducibility check}
+
+\texttt{python run\_\allowbreak{}all.\allowbreak{}py} was run on an \textbf{empty} \texttt{data/\allowbreak{}processed/\allowbreak{}} (the previous outputs moved aside):
+
+\begin{center}\small
+\begin{tabularx}{\linewidth}{l>{\raggedright\arraybackslash}X}
+\toprule
+step & time \\
+\midrule
+ingest & 496 s \\
+preprocess & 1,248 s \\
+aggregate & 57 s \\
+ml\_surges & 3 s \\
+ml\_anomaly & 413 s \\
+ml\_forecast & 283 s \\
+\textbf{total} & \textbf{2,500 s (41.7 min)} \\
+\bottomrule
+\end{tabularx}
+\end{center}
+
+All 22 output files were rebuilt with the same row counts. 14 tables and both metrics JSON files are identical to the previous run, including \texttt{surges}, \texttt{anomaly\_\allowbreak{}points}, \texttt{forecast}, \texttt{anomaly\_\allowbreak{}metrics.\allowbreak{}json} and \texttt{forecast\_\allowbreak{}metrics.\allowbreak{}json}. The anomaly scores of all 16,112,951 events are identical. \texttt{cells\_\allowbreak{}r5.\allowbreak{}.\allowbreak{}r9} differ only in row order (DuckDB groups in parallel) and match to 1e-9 once sorted. The fixed seeds and time-based splits are enough to reproduce every number in this section.
+
+\texttt{src/\allowbreak{}ml\_\allowbreak{}explain.\allowbreak{}py} (46 s) and the forecast contributions (section 4.5) were also added after this run. \texttt{src/\allowbreak{}time\_\allowbreak{}stats.\allowbreak{}py} (partial days and duration tables, section 2.5) was added after this run, between \texttt{aggregate} and \texttt{ml\_\allowbreak{}surges} in \texttt{run\_\allowbreak{}all.\allowbreak{}py}; it takes about 8 s and is deterministic (a second run writes identical tables).
+
+The dashboard was then started on the rebuilt files and is ready in 5.3 s (warm) / 12.3 s (first start after the run; see 3.3). The \textbf{map error} ``Cannot read properties of undefined (reading 'layers')'', which appeared in some page loads, was a resize: the KPI row and the timeline filled in about 4.9 s after the first paint, the map shrank from 664 to 499 px while MapLibre was still loading its style, and Plotly's redraw failed. The KPI row is now pre-filled with the default cards, and the timeline's height is reserved, so the map keeps its size from the first frame. No error in 8 consecutive page loads (before the fix: 1 of 4 and 2 of 3 loads failed in two earlier tests).
+
+\end{document}

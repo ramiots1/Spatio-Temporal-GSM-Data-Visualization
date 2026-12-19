@@ -1,4 +1,4 @@
-# REPORT — HAICK 2026 GSM Spatio-Temporal Visualization
+# REPORT: HAICK 2026 GSM Spatio-Temporal Visualization
 
 > Every claim here must be backed by computed output from the pipeline.
 
@@ -444,7 +444,37 @@ r5/r7/r9 cells. The inspector now selects such a cell through its r9 children, e
 it (parent of the event's r9 cell). It returns the same count as the cell table (573,131 events for the busiest r6
 cell; test `test_inspector_selects_derived_resolutions_through_children`).
 
-### 4.5 Reproducibility check
+### 4.5 Model explanations (`src/explain.py`, `src/ml_explain.py`, `src/ml_forecast.py`)
+Every explanation is a **model explanation of the model estimate**: it says which inputs moved the model, never what
+causes a network failure.
+
+- **Surges** need no extra model: outage = events x minutes per event, and each factor has its own z-score (section 4.1).
+  9 Sep 2023: +35.2% outage = +30.0% events (z = 4.0) and +2.5% minutes per event (z = 0.3). The other three surges:
+  +41.8% / +2.3% (16 Feb 2024), +19.4% / +4.4% (16 Jun 2023), +13.3% / +8.6% (24 Feb 2024); all "more events".
+- **Anomaly scores** (`python -m src.ml_explain` -> `anomaly_explain.parquet`, `anomaly_explain.json`,
+  `docs/figures/anomaly_reasons_top1.png`; 46 s, no rescoring): for each of the 161,128 top-1% events, the 3 features
+  farthest from the training median in robust z units. The medians come from the same seeded training sample as
+  `src.ml_anomaly`; the first reason equals the stored main reason for 100% of the events (asserted). Main reasons:
+  implied speed 105,269, duration 36,355, cell density 16,767, displacement 2,737. In the spatial model 58.2% of the top
+  events have a second reason beyond 3 robust deviations (non-spatial model: 0%; its second explainable feature, the
+  duration mismatch, is zero for all but 3 events). Most frequent pairs: implied speed + cell density 53,689, implied
+  speed + displacement 50,316, duration + duration mismatch 34,032. In the top 0.1%, 75.3% of the events whose main
+  reason is implied speed carry no rule flag (8,475 of 11,259); for the other main reasons none does.
+- **Forecast** (`forecast_contrib.parquet`, 225,522 rows = every test and forecast row of `forecast.parquet`;
+  `docs/figures/forecast_contrib_global.png`): LightGBM's built-in TreeSHAP (`predict(..., pred_contrib=True)`), one
+  contribution per feature plus a bias of 0.029% (the model's average output), in percentage points of share. The sum
+  equals the raw prediction to 1.2e-14 on the test rows (asserted in the step; `tests/test_explain.py` checks it on a toy
+  model and on the saved file, where `predicted` = max(raw, 0)). Global, mean |contribution| on the 201,603 test rows:
+  cell size in training 39.5% of the total, share yesterday 13.2%, 7-day mean 13.0%, same weekday last week 8.0%,
+  28-day mean 6.9%, the four calendar flags together 2.1%. Gain importance agrees on the top four; it ranks the
+  neighbours' share yesterday higher (5th, 5.5% of gain, vs 9th, 2.1% of contributions) and the 28-day mean lower (8th,
+  3.7%, vs 5th, 6.9%). Local: the inspector's "Why this forecast" averages the contributions of a cell over the 7
+  forecast days and prints the three largest; for the top 10 predicted hotspots the first is always the cell size
+  (+0.52 to +1.20 pp), then recent shares; the exception is 3 km NE of Illizi, where a near-silent neighbourhood
+  (neighbours' 7-day mean share 0.01%) adds +0.37 pp. Computing the contributions adds about 5 minutes to the step
+  (723 s in that run, against 283 s); the forecast itself is unchanged (`forecast.parquet` identical to the previous run).
+
+### 4.6 Reproducibility check
 `python run_all.py` was run on an **empty** `data/processed/` (the previous outputs moved aside):
 
 | step | time |
@@ -463,6 +493,7 @@ The anomaly scores of all 16,112,951 events are identical. `cells_r5..r9` differ
 parallel) and match to 1e-9 once sorted. The fixed seeds and time-based splits are enough to reproduce every number in
 this section.
 
+`src/ml_explain.py` (46 s) and the forecast contributions (section 4.5) were also added after this run.
 `src/time_stats.py` (partial days and duration tables, section 2.5) was added after this run, between `aggregate` and
 `ml_surges` in `run_all.py`; it takes about 8 s and is deterministic (a second run writes identical tables).
 

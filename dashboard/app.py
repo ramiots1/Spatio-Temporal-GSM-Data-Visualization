@@ -65,6 +65,9 @@ ANOM_STEPS = [ANOM["slider"][str(q)] for q in C.ANOMALY_SLIDER_STEPS] if ANOM el
 ANOM_TOP = [f"{100 * (1 - q):g}%" for q in C.ANOMALY_SLIDER_STEPS]       # "1%", "0.5%", ...
 FC = pd.read_parquet(P / "forecast.parquet") if (P / "forecast.parquet").exists() else None
 FCM = json.loads((P / "forecast_metrics.json").read_text(encoding="utf-8")) if (P / "forecast_metrics.json").exists() else None
+# model explanation of the forecast (LightGBM contributions), forecast week only: small, read at start
+FCX = (pd.read_parquet(P / "forecast_contrib.parquet", filters=[("is_future", "==", True)])
+       if (P / "forecast_contrib.parquet").exists() else None)
 if FC is None or FCM is None:
     FC = FCM = None
 FC_DAYS = sorted(FC[FC.is_future].date.unique()) if FC is not None else []
@@ -1506,7 +1509,30 @@ def _fc_block(target: dict):
                                                                 "predicted (blue) on the test period, then the recursive 7-day forecast; "
                                                                 "band = p10-p90 quantile models.")]),
                      html.Div(f"Share of the day's events in {where}, test period + next 7 days", className="hint"),
-                     dcc.Graph(figure=fig, config={"displayModeBar": False})])
+                     dcc.Graph(figure=fig, config={"displayModeBar": False}),
+                     fc_why(c6)])
+
+
+def fc_why(c6: int):
+    """'Why this forecast': the 3 largest LightGBM contributions (TreeSHAP), averaged over the 7 forecast days."""
+    if FCX is None:
+        return None
+    d = FCX[FCX.h3_int == c6]
+    if d.empty:
+        return None
+    from src.explain import mean_explanation, pp, top_contributions
+    from src.ml_forecast import FEATURES
+    bias, raw, c, v = mean_explanation(d, FEATURES)
+    top = top_contributions(c, v, k=3)
+    rest = float(c.sum() - sum(x for _, x, _ in top))
+    return html.Div([
+        html.H5(["Why this forecast · model explanation ",
+                 tip("LightGBM's own TreeSHAP contributions: the prediction = the model's average cell share + one contribution "
+                     "per feature, in percentage points of share, averaged over the 7 forecast days. They explain the MODEL "
+                     "ESTIMATE, i.e. which inputs pushed it up or down; they are not causes of network failure.")]),
+        html.Div(f"Mean predicted share, next 7 days: {raw:.3f}% = average cell {bias:.3f}%", className="hint"),
+        html.Ul([html.Li(t) for _, _, t in top] + [html.Li(f"other {len(c) - len(top)} inputs ({pp(rest)})", className="muted")],
+                className="why")])
 
 
 def _ml_block(ml: dict | None, n: int):

@@ -1,4 +1,7 @@
-# HAICK 2026 — Spatio-Temporal GSM Dashboard
+# Spatio-Temporal GSM Dashboard
+
+**Report:** [REPORT_short.md](REPORT_short.md) · [PDF](docs/report/report.pdf) (short report, about 11 pages) ·
+full technical report: [REPORT.md](REPORT.md)
 
 Interactive Plotly Dash dashboard exposing sampling bias, temporal patterns and GSM dead zones from
 event-triggered fleet telemetry.
@@ -23,7 +26,8 @@ python -m src.aggregate    # dashboard tables             -> hourly, cells_r5..r
 python -m src.time_stats   # partial days + event-duration stats per day / hour -> day_quality, duration_daily, duration_hourly (~8 s)
 python -m src.ml_surges    # ML: weekday-aware outage surge days -> surges.parquet (~3 s)
 python -m src.ml_anomaly   # ML: IsolationForest anomaly score of every event -> event_scores, anomaly_points, docs/anomaly_top20.md (~7 min)
-python -m src.ml_forecast  # ML: LightGBM next-day hotspot forecast per r6 cell + 7 days ahead -> forecast, forecast_metrics (~5 min)
+python -m src.ml_explain   # ML: top-3 reasons of every top-1% anomaly score -> anomaly_explain (~1 min)
+python -m src.ml_forecast  # ML: LightGBM next-day hotspot forecast per r6 cell + 7 days ahead, with its feature contributions -> forecast, forecast_metrics, forecast_contrib (~5 min)
 python -m pytest           # unit tests
 ```
 Or all steps in order: `python run_all.py` (`python run_all.py --from ml_surges` reruns only the ML steps).
@@ -78,6 +82,12 @@ top dead zones over time.
 ![anomaly score in the inspector](docs/figures/dashboard_anomaly_inspector.png)
 ![predicted hotspots (model estimate)](docs/figures/dashboard_forecast.png)
 ![forecast in the inspector](docs/figures/dashboard_forecast_inspector.png)
+
+The inspector's forecast block ends with **"Why this forecast"**: the three largest LightGBM contributions (TreeSHAP) behind the
+cell's prediction, a model explanation of the model estimate, not a cause of the drops.
+
+**Report build.** `python docs/report/build_short.py` converts `REPORT_short.md` into `docs/report/report.tex`; compile it with
+`tectonic docs/report/report.tex` or `pdflatex` (twice), or on Overleaf (standard packages only, figures from `docs/figures/`).
 
 ## Repository layout
 `src/` · `notebooks/` · `dashboard/` · `docs/` · `data/` (gitignored) · `REPORT.md`
