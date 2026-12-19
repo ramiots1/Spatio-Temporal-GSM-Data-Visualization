@@ -1,6 +1,6 @@
 # Spatio-Temporal GSM Dashboard
 
-**Report:** [REPORT_short.md](REPORT_short.md) · [PDF](docs/report/report.pdf) (short report, about 11 pages) ·
+**Report:** [REPORT_short.md](REPORT_short.md) · [PDF](REPORT.pdf) (short report, 14 pages plus cover and contents) ·
 full technical report: [REPORT.md](REPORT.md)
 
 Interactive Plotly Dash dashboard exposing sampling bias, temporal patterns and GSM dead zones from
@@ -87,7 +87,8 @@ The inspector's forecast block ends with **"Why this forecast"**: the three larg
 cell's prediction, a model explanation of the model estimate, not a cause of the drops.
 
 **Report build.** `python docs/report/build_short.py` converts `REPORT_short.md` into `docs/report/report.tex`; compile it with
-`tectonic docs/report/report.tex` or `pdflatex` (twice), or on Overleaf (standard packages only, figures from `docs/figures/`).
+`tectonic docs/report/report.tex` or `pdflatex` (twice), or on Overleaf (standard packages only, figures from `docs/figures/`),
+then move the resulting `docs/report/report.pdf` to `REPORT.pdf` at the repository root.
 
 ## Repository layout
 `src/` · `notebooks/` · `dashboard/` · `docs/` · `data/` (gitignored) · `REPORT.md`

@@ -4,19 +4,21 @@
 
 ### Team Quantix
 
-Team members: …
-
 December 2026
 
 Repository: https://github.com/ramiots1/Spatio-Temporal-GSM-Data-Visualization
 
-PDF version: [docs/report/report.pdf](docs/report/report.pdf)
+PDF version: [REPORT.pdf](REPORT.pdf)
 
-## 1. The problem in one paragraph
+## 1. Brainstorming and exploration
+
+### 1.1 The problem
 
 A fleet of vehicles in Algeria logs an event each time its GSM signal drops below 30%, with the start and end time, the start and end position and the duration. There is no vehicle identifier, and nothing is logged while the signal is good. Two consequences drive every design choice of this dashboard. First, **an empty area is not a healthy area**: it means either good coverage or that no vehicle passed, and the data cannot tell which. Second, **raw counts measure exposure**: the number of events in a place or on a day is roughly (vehicles driving there) × (chance of a drop), and the first factor dominates. A Friday has about an eighth of a Sunday's events because fewer vehicles drive, not because the network improves. Our dashboard shows where and when this fleet loses signal, separates short drops on the move from long drops where vehicles stand still, says where the evidence is thin, and divides out exposure wherever two places or two periods are compared.
 
-## 2. Data at a glance
+### 1.2 Initial observations
+
+We first profiled every file before writing any view (`python -m src.eda`, log in `docs/eda_output.txt`; `REPORT.md` section 1).
 
 All figures come from the pipeline output (full details in `REPORT.md`, sections 1 and 2).
 
@@ -33,7 +35,31 @@ All figures come from the pipeline output (full details in `REPORT.md`, sections
 | Map cells (H3) | 2,039 occupied cells at r5 (about 8.5 km), 25,295 at r7 (about 1.2 km), 180,222 at r9 (about 174 m) |
 | Event classes | stationary 35.8%, mobile under 5 min 30.0%, mobile 5 min or more 12.8%, unknown (no start position) 21.1%, anomalous 0.24% |
 
-## 3. Tech stack and pipeline
+### 1.3 Hypotheses and what the data said
+
+1. **Counts follow fleet activity, not the network.** Confirmed: mean events per file are 61,670 from Sunday to Thursday, 22,596 on Saturday and 8,145 on Friday, and public holidays fall to 6.1 to 18.5% of a typical day of their weekday. Consequence: every comparison in the dashboard divides exposure out (same-weekday baselines, shares, weekday alignment).
+2. **Stationary or stuck coordinates behave differently from drops on the move.** Confirmed: 11 exact coordinates repeat 1,796 to 12,121 times with start equal to end in 98 to 100% of cases, on 54 to 305 days; they look like depots or a GPS repeating its last fix. Consequence: a depot rule (section 2.4) and a stationary class.
+3. **Very long events are parked vehicles, not continuous outages.** Supported: 51 events last 24 h or more, 54.9% of them have no start position, and 4 of the 8 longest start at the same spot and last 13 to 32 days. Consequence: durations are split by clock hour and never read as one long outage of a road.
+4. **A missing start position is informative.** Confirmed: it is missing for 6.3% of events under 1 min but 54.1% of events of 2 h or more. Consequence: such events are placed at their end position and flagged, not dropped, which would have removed the worst places first.
+
+### 1.4 How we approached the "< 30%" data traps
+
+| Trap | What we found | What we did |
+| :- | :- | :- |
+| Only drops are logged | no row means good signal or no vehicle | no hexagon is drawn where nothing was logged, and the legend says "no hexagon = unknown"; no colour means "healthy" |
+| Missing days and months | 62 days without a file (October, November 2023, 15 December 2023); 14 partial days | shown as "no data" hatches, never as zero events; partial days left out of every baseline |
+| Exposure bias | Friday has about an eighth of a Sunday's events | same-weekday baselines, shares instead of counts, weekday-aligned comparisons |
+| Longitude first | 0 rows parse only when swapped | parse first number as longitude, swap and flag only if the swapped pair alone falls in Algeria (0 rows) |
+| Dates | first field above 12 in 9,867,511 rows, second never | explicit day-first format; 0 failures |
+| Midnight and multi-day | 2,500 events cross midnight, the longest lasts 765 h | each event is counted once at its start and its minutes are split by clock hour (section 2.3) |
+| Duplicates across files | the start date equals the file date for every row | cross-file duplicates cannot occur; 884 exact duplicates inside files are flagged |
+| Depot or stuck GPS | 11 coordinates, 90,638 events | excluded from cells, drawn as white dots with an explanation |
+| Sparse evidence | 40.6% of r7 cells are sparse | sparse hexagons are outlines with no fill |
+| French Excel files | `,` in 184 files, `;` in 150; BOM in 150 | delimiter, encoding, decimal separator and title rows detected per file (section 2.2) |
+
+## 2. Data process and pipeline
+
+### 2.1 Pipeline and tech stack
 
 Only what the code imports or runs is listed (bounds from `requirements.txt`, tested version in parentheses; `jupyter` is listed there but unused). Python 3.11.
 
@@ -57,9 +83,62 @@ Only what the code imports or runs is listed (bounds from `requirements.txt`, te
 
 The full run took 2,500 s (41.7 min) before steps 4 and 7 were added. The dashboard then starts in about 5 s.
 
-## 4. Our view, explained
+### 2.2 Cleaning
 
-### 4.1 Overview layout
+Nothing is deleted: every raw row stays in `events.parquet` with boolean `flag_*` columns, and each table states which flags it excludes. All thresholds live in `src/config.py`.
+
+- **Files:** month and year from the French folder name, day from the file name; 334 files, 0 warnings. The header row is found by its first column name, so Excel title rows would be skipped (none of the 334 has any). The delimiter is detected per file (`,` in 184, `;` in 150), a decimal comma is looked for in `;` files (none uses one), and files are read as UTF-8 with a cp1252 fallback (all 334 decode as UTF-8).
+- **Values:** dates with the explicit day-first format, durations as `H:MM:SS` with hours beyond 24, coordinates as "lon , lat" with a decimal comma or scientific notation accepted: 0 failures on any non-null value.
+- **Location:** the start position if valid, else the end position, else none: 78.88% by start, 21.02% by end, 0.10% without location. `loc_source` keeps the choice visible in the map hover and the inspector.
+- **Analysis set:** everything except the 884 duplicates and the 90,638 depot events, that is 16,022,313 events, 16,005,748 of them located.
+
+### 2.3 Midnight and multi-day intervals
+
+A file holds the events that start that day (the start date equals the file date for all 16,113,835 rows), so an event that runs past midnight is not repeated in the next file. Each event is **counted once, at its start hour**, and its duration (`TotalDuration`) is **split by clock hour** into `hourly.parquet` (17,058,882 rows, 1.0587 per event): a 23:50 to 00:20 event puts 10 minutes in the 23:00 hour and 20 minutes in the next day's 00:00 hour, and a 765-hour event adds minutes to every day it covers. Outage minutes per day or per hour therefore show when the signal was actually down. The 107 events that never closed count as events with no duration.
+
+### 2.4 GPS anomaly rules and event classes
+
+- **Anomaly rules** (rows of `events.parquet`): implied speed between start and end above 200 km/h, 38,997 (the speed has median 13.5 km/h, p99 107 and p99.9 11,048, so the tail is position jumps); coordinate outside Algeria, 12; end before start, 3; `TotalDuration` and end minus start more than 60 s apart, 2; (0, 0) coordinates, swapped coordinates and EventValue of 30% or more, 0 each. An event with any of them is **anomalous** (39,012, 0.24%): white rings on the map, removable everywhere with "Hide anomalous".
+- **Event classes:** unknown if a position or the duration is missing; stationary if start and end are less than 250 m apart (the median displacement is 301 m, so 250 m tolerates GPS jitter); mobile under 5 min; mobile 5 min or more.
+- **Depots and stuck GPS:** an exact coordinate (rounded to about 1 m) with at least 1,000 events on at least 30 distinct days and start equal to end in at least 90% of them. The 11 coordinates of section 1.3 qualify and no other coordinate reaches 1,000 events; their 90,638 events leave the analysis set.
+
+### 2.5 Aggregation choices
+
+- **H3 hexagons** instead of points or clusters: equal-area cells, no overplotting, and one hierarchy from r5 (about 8.5 km) to r9 (about 174 m), with r6 and r8 derived from each event's r9 cell. Every level sums to the same 16,005,748 located events. The map picks the finest level whose hexagons are at least 14 px wide on screen.
+- **Confidence per cell:** high with at least 30 events on at least 10 distinct days, medium with 10 events on 3 days, otherwise sparse. Distinct days count more than events because, without a vehicle id, events of one day in one cell are probably one vehicle passing. At r7, 40.4% of cells are high, holding 99.2% of events, and 40.6% are sparse; at r9, 60.7% are sparse.
+- **Tables for the linked views:** per hour (`timeline_hourly`), per cell and day (`cell_daily_r7`) and per cell, hour and class (`cell_hour_r7`, 8,876,179 rows), so any time, weekday-hour and class selection can be re-aggregated without touching the 16 million events. Hours of days without a file have no row at all, which is how "no data" stays distinct from "no events".
+- **Partial days:** a day whose file has less than 20% of the median rows of its weekday (14 days); shown, but excluded from baselines and comparisons.
+
+## 3. Graphical and UX choices
+
+### 3.1 Encodings and chart types
+
+| Question | Chart | Why this form |
+| :- | :- | :- |
+| Where are the drops? | H3 hexagon map, one metric at a time, 7 classes on a log scale | aggregates millions of events without overplotting; a log scale because cell values span several orders of magnitude (total outage 0.03 h to 8,182 h at r5) |
+| Where does the signal stay silent on the road? | start to end line segments | shows the extent of long mobile drops, which a hexagon cannot |
+| How does it change over time? | bars per day with a 7-day mean, and a line with a band for minutes per event | counts show activity; minutes per event does not scale with the fleet |
+| Is a day unusual? | calendar heatmap against the same weekday's median | one cell per day reveals holes and holidays at a glance |
+| When in the week? | weekday × hour heatmap of row shares | compares the shape of each day, not its volume |
+| What kind of drop? | one 100% bar plus share lines per week or per hour | shares remove volume; lines make a few points of change visible |
+| Did the worst cells change? | horizon chart, one row per cell | ten year-long series in 340 px, each against its own median |
+| Period A against B | diverging map of the change in share | a uniform change in fleet volume gives zero everywhere |
+
+### 3.2 Colour-blind-safe palettes and the bivariate scale
+
+Every palette was checked by simulating protanopia, deuteranopia and tritanopia (Machado 2009 matrices) and measuring OKLab distances; the checks are unit tests, so a palette change that breaks them fails the build.
+
+- **Sequential (map):** matplotlib inferno, perceptually uniform, with its near-black start cut so the lowest class stays visible on the dark basemap, and without blue (reads as "water" or "healthy") or grey (reads as "no data"). Brighter means more; neighbouring classes are at least 8.7 apart in every simulated vision.
+- **Bivariate (map, "Advanced"):** events × mean duration on a 3 × 3 scale with tertile breaks of the log values per resolution. Events grow towards purple, duration towards orange, and lightness rises with both, so "brighter = worse" still holds; neighbouring classes are at least 9.5 apart in every simulated vision. It is kept as an option because two variables in one colour are harder to read than one metric.
+- **Diverging (compare mode, calendar, horizon chart):** teal for better, a neutral dark grey middle, red-orange for worse, lightness rising away from the middle; at least 8.3 apart. Teal against red-orange separates on the blue-yellow axis that red-green colour blindness keeps.
+- **Event classes:** three shades of one blue for the ordered movement classes, grey for unknown, red for anomalous; at least 9.9 apart for any pair.
+- **Access:** native keyboard controls with a visible focus ring, two font weights, tabular numbers, motion off when the system asks for reduced motion.
+
+### 3.3 Missing data against healthy coverage
+
+The layout never lets absence look like good news. **No hexagon** means unknown, and the legend says so on every map. **An outline** means too little evidence (sparse). **A dark hatch** labelled "no data" marks days without a file on every timeline and in the calendar, off the colour scale; **a light hatch** marks partial days; **a dotted outline** marks days without a baseline. The KPI row states "62 without a file: no data, not 0 · 14 partial", and the "Why are some areas empty?" chip in the header explains all of this in one place. **White dots** mark depots so that they are not mistaken for dead zones.
+
+### 3.4 Overview layout
 
 ![Overview of the dashboard](docs/figures/dashboard_overview.png)
 
@@ -67,7 +146,7 @@ The full run took 2,500 s (41.7 min) before steps 4 and 7 were added. The dashbo
 
 Everything fits on one projector screen: KPIs, map, filters, ranked dead zones and the full history. One selection (time range, weekday and hour cells, event classes) drives every view; the detailed time views sit below the fold. **Honest-data choice:** the KPI row says how many days have no file and how many are partial before any chart is read.
 
-### 4.2 Map: hexagons, one metric, uncertainty
+### 3.5 Map: hexagons, one metric, uncertainty
 
 ![Map zoomed on the Algiers to Blida corridor](docs/figures/report/map_zoom.png)
 
@@ -75,7 +154,7 @@ Everything fits on one projector screen: KPIs, map, filters, ranked dead zones a
 
 Events are aggregated into H3 hexagons, so nothing is overplotted; the resolution follows the zoom (r5 to r9) so hexagons stay 14 to 37 px wide. Colour encodes one metric at a time (total outage time by default) on 7 inferno classes, log scale clipped at the 99th percentile. **Honest-data choices:** a hexagon with fewer than 10 events or 3 distinct days is an outline with no fill (a faint fill would read as "low"); depot and stuck-GPS coordinates are removed from the counts and drawn as white dots; where no event was logged nothing is drawn, and the legend says "no hexagon = unknown".
 
-### 4.3 Long mobile segments layer
+### 3.6 Long mobile segments layer
 
 ![Map layers: segments and anomaly points](docs/figures/report/layers.png)
 
@@ -83,11 +162,11 @@ Events are aggregated into H3 hexagons, so nothing is overplotted; the resolutio
 
 Each line joins the start and end of a drop of 5 min or more while moving: the road sections where tracking goes silent. Of the 2,057,786 such segments, a fixed random sample of at most 4,000 in view is drawn, on a neutral grey to white ramp that cannot be confused with the hexagon scale. **Honest-data choice:** the legend prints how many segments exist and how many are drawn, so line density is never read as real density.
 
-### 4.4 Anomaly layer
+### 3.7 Anomaly layer
 
 Rule-based anomalies (implied speed above 200 km/h, positions outside Algeria, duration disagreeing with the timestamps) use **one marker style, a white ring**, never a colour of the scale (Figure 3). 38,860 of the 38,866 located anomalies are speed jumps, 96.5% of them between 17 and 24 December 2023, right after the collection hole. **Honest-data choice:** a ring marks where the GPS claimed to be, not a dead zone; "Hide anomalous" removes these events everywhere.
 
-### 4.5 Inspector
+### 3.8 Inspector
 
 ![Inspector of the Bab Ezzouar cell](docs/figures/report/inspector.png)
 
@@ -95,7 +174,7 @@ Rule-based anomalies (implied speed above 200 km/h, positions outside Algeria, d
 
 Clicking a hexagon, a depot dot or a list row opens a drawer with the cell's numbers, confidence label, duration histogram, class breakdown, anomaly flags and a paginated event table, all following the current filters; for a depot it explains why it is excluded. **Honest-data choice:** counts reconcile exactly with the cell tables (unit tests), and the share of events positioned from their end point is shown.
 
-### 4.6 Top dead zones and their history (horizon chart)
+### 3.9 Top dead zones and their history (horizon chart)
 
 ![Top dead zones over time](docs/figures/dashboard_time_horizon.png)
 
@@ -103,7 +182,7 @@ Clicking a hexagon, a depot dot or a list row opens a drawer with the cell's num
 
 The Top dead zones list ranks high-confidence r7 cells (at least 30 events on 10 days) by total outage time, named by an offline nearest-town lookup. The horizon chart shows the daily history of the same cells against their own median (red-orange above, teal below, brighter beyond ×2 or ×0.5); clicking a row selects the cell on the map. **Honest-data choice:** the chart says what it shows: in every row Fridays and Saturdays sit at about ×0.25 to ×0.30 of the median, which is exposure, not better coverage.
 
-### 4.7 Docked timeline and detail chart
+### 3.10 Docked timeline and detail chart
 
 ![Detail timeline](docs/figures/dashboard_time_detail.png)
 
@@ -111,7 +190,7 @@ The Top dead zones list ranks high-confidence r7 cells (at least 30 events on 10
 
 The strip under the map is always visible; brushing it sets the range, and the detail chart goes down to hourly bars for 72 hours or less. The top panel keeps events per day with a 7-day mean over usable days. The second panel shows **mean minutes per event** instead of outage minutes per day, which was just events × minutes per event and repeated the first panel (daily mean 3.27 to 8.43 min, median 3.54). **Honest-data choice:** days without a file are hatched "no data", never zero; partial days get a lighter hatch, and the rolling mean skips both.
 
-### 4.8 Calendar "vs typical day"
+### 3.11 Calendar "vs typical day"
 
 ![Calendar and weekday by hour](docs/figures/dashboard_time_calendar_heat.png)
 
@@ -119,11 +198,11 @@ The strip under the map is always visible; brushing it sets the range, and the d
 
 Each day is its events divided by the median of the same weekday over the previous 6 weeks, on a diverging scale centred at ×1. This removes the weekend effect and slow drift: 278 days get a ratio, median 0.999, 90% of days between 0.75 and 1.19. **Honest-data choice:** missing days are dark cells with a grey diagonal (off the scale), partial days a dotted diagonal, and days without enough history are outlined "no baseline".
 
-### 4.9 Weekday × hour
+### 3.12 Weekday × hour
 
 By default each cell is the share of that weekday's events in that hour, so each row sums to 100% (Figure 7, right). Sunday to Thursday peak at 10 and 11 h (11.4 to 11.6% each); Friday is a different day, with 49.0% of its events between 08 and 15 h and 31.5% between 17 and 21 h. A toggle shows mean minutes per event instead (3.4 to 3.5 min in working hours, 4.2 to 5.8 min between 02 and 06 h). **Honest-data choice:** the normalisation is explained in the "i" tooltip, and partial days are left out.
 
-### 4.10 Stationary vs mobile
+### 3.13 Stationary vs mobile
 
 ![Stationary vs mobile, weekly and by hour](docs/figures/dashboard_time_classes.png)
 ![Stationary vs mobile by hour of day](docs/figures/dashboard_time_classes_hour.png)
@@ -132,7 +211,7 @@ By default each cell is the share of that weekday's events in that hour, so each
 
 Classes come from start and end position and duration: stationary (less than 250 m apart), mobile under 5 min (tunnels, shadow zones), mobile 5 min or more, unknown (no start position) and anomalous. One bar for the period, weekly share lines and a "by hour of day" toggle use three shades of one blue for the ordered movement classes, grey for unknown, red for anomalous. The weekly stationary share stays between 32.2% and 38.8%; by hour it falls from 36.7% in the day to 17.5% at 05 h. **Honest-data choice:** shares remove fleet volume; a week needs 4 usable days or it is a gap.
 
-### 4.11 Compare mode
+### 3.14 Compare mode
 
 ![Compare mode](docs/figures/dashboard_compare.png)
 ![Compare overlay aligned by weekday](docs/figures/dashboard_time_compare.png)
@@ -141,7 +220,7 @@ Classes come from start and end position and duration: stationary (less than 250
 
 Period B is aligned to A by weekday: it moves to the nearest day with A's start weekday and takes A's length. As picked, B (1 to 30 March 2024) held 10 Fridays and Saturdays against 8 in A, which alone made it look 12.2% quieter per day; aligned, the gap is -5.4%. Hexagons are coloured by log2 of their share in B over their share in A (teal = share fell, red-orange = rose, dark grey = same). **Honest-data choice:** shares cancel a uniform change in fleet volume, hexagons with fewer than 30 events in A and B are not coloured, and partial days are left out.
 
-## 5. How each kind of event is handled and what ATS does next
+## 4. How each kind of event is handled and what ATS does next
 
 | Kind of event | How we recognise it | What the dashboard does with it | What ATS does next |
 | :- | :- | :- | :- |
@@ -149,16 +228,16 @@ Period B is aligned to A by weekday: it moves to the nearest day with A's start 
 | Brief mobile drop, under 5 min (30.0%) | moving, short | counted in the hexagons; class filter | Low priority: tunnels, cuttings and shadow zones on known roads. Expect delayed data, not lost data. |
 | Long mobile drop, 5 min or more (12.8%) | moving, long | hexagons plus the start to end segment layer | Report the road sections to the GSM operator, and plan buffering for routes that cross them. |
 | Unknown position (21.1%) | no start coordinate; placed at the end point | counted at the end point; share shown in the hover and the inspector | Check the trackers: the start is missing more often for long events (6.3% under 1 min, 54.1% for 2 h or more), so logging the last GPS fix at the moment of the drop would locate the worst places. |
-| Anomalous (0.24%) | rules: implied speed above 200 km/h, position outside Algeria, swapped or zero coordinates, duration mismatch over 60 s, end before start | white rings; "Hide anomalous" removes them everywhere; model scores on top (section 6.2) | Audit the GPS of the trackers involved, starting with the week of 17 December 2023 (96.5% of the located anomalies). Not a coverage problem. |
+| Anomalous (0.24%) | rules: implied speed above 200 km/h, position outside Algeria, swapped or zero coordinates, duration mismatch over 60 s, end before start | white rings; "Hide anomalous" removes them everywhere; model scores on top (section 5.2) | Audit the GPS of the trackers involved, starting with the week of 17 December 2023 (96.5% of the located anomalies). Not a coverage problem. |
 | Depot or stuck GPS (90,638 events at 11 coordinates) | the same coordinate on at least 30 days, at least 1,000 events, start equals end in at least 90% | excluded from every count; white dots with an explanation in the inspector | Check the devices parked at these places and whether the depot itself lacks coverage. |
 | Partial days (14) and missing days (62) | file below 20% of a typical day of its weekday; no file | hatched and labelled; excluded from every baseline, surge score and comparison | Complete the collection for the missing months and check the export on holidays. |
 | Very long events (51 of 24 h or more) | duration | split by clock hour so the outage is counted on the days it covers | Mostly vehicles parked in a dead area (54.9% have no start position): treat as stationary. |
 
-## 6. AI part
+## 5. AI part
 
 All models run offline in the pipeline and write Parquet; the dashboard only reads them. Every model output in the dashboard is labelled "model estimate", and every explanation below is labelled **"model explanation of the model estimate"**: it says which inputs moved the model, never what causes a network failure. The limit common to all three: the models learn where and when this fleet reports drops, which mixes network quality with where the vehicles drive.
 
-### 6.1 Duration surges
+### 5.1 Duration surges
 
 **Question.** On which days was the total outage time abnormally high?
 
@@ -184,7 +263,7 @@ All models run offline in the pipeline and write Parquet; the dashboard only rea
 
 **Limits.** Fleet-wide only, so a regional problem is diluted; the 6-week window absorbs slow deterioration.
 
-### 6.2 Anomaly scoring
+### 5.2 Anomaly scoring
 
 **Question.** Which events look unlike the others, beyond what the hand-written rules catch?
 
@@ -211,7 +290,7 @@ Two worked examples (from `docs/anomaly_top20.md`):
 
 **Limits.** Unusual is not wrong; there is no ground truth, so the overlap with the rules shows only that the model recovers the known GPS errors.
 
-### 6.3 Hotspot forecasting
+### 5.3 Hotspot forecasting
 
 **Question.** Tomorrow, in which r6 cells (about 3.2 km) will the fleet log the largest part of its drops?
 
@@ -264,15 +343,7 @@ Every row is led by the cell's size, then its recent shares: a busy cell stays b
 
 **Limits.** "Hotspot" means where this fleet will log the most drops, which follows where it drives; one test window (February and March 2024, partly Ramadan); contributions explain the model, not the network.
 
-## 7. Visual and accessibility choices
-
-- **One metric at a time** on the map, with one legend; a bivariate events × duration view is kept under "Advanced".
-- **Palettes tested for colour blindness** in unit tests (protanopia, deuteranopia and tritanopia simulated with the Machado 2009 matrices, OKLab distances): inferno for magnitude without its near-black start, no blue and no grey; diverging teal, dark grey, red-orange for "better or worse"; three shades of one blue for ordered classes. Neighbouring classes stay at least 8.7 apart (sequential), 8.3 (diverging) and 9.9 (event classes) in every simulated vision.
-- **Missing data has its own marks**, never a colour of a data scale: no hexagon (unknown), outline (sparse), dark hatch (no file), light hatch (partial day), dotted outline (no baseline).
-- **Exposure is divided out** wherever things are compared (calendar, weekday × hour, class shares, compare mode, forecast target); raw counts remain only where they show activity itself.
-- **Keyboard and motion:** native controls with a visible focus ring; motion off when the system asks for reduced motion.
-
-## 8. Limits
+## 6. Limits
 
 - **No vehicle identifier and no record of good signal.** Exposure can be divided out by calendar and by share, but the number of vehicles that passed a place is unknown, so a dead zone ranking still favours busy roads.
 - **Gaps.** October and November 2023 are missing, December 2023 has a collection hole, and holidays are partial; the dashboard marks them, but trends across the gap are weak.
@@ -280,7 +351,7 @@ Every row is led by the cell's size, then its recent shares: a busy cell stays b
 - **Filtered maps** stop at r7, because the per-hour table exists only at that resolution.
 - **Models** learn this fleet's reporting, not network coverage, and their explanations describe the model only.
 
-## 9. Appendix: how to run
+## 7. Appendix: how to run
 
 ```
 pip install -r requirements.txt

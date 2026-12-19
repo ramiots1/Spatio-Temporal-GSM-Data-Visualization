@@ -54,9 +54,84 @@ All numbers below come from `python -m src.eda` (full log: `docs/eda_output.txt`
 4. Missing start coordinates are informative (more frequent for long events), so imputing from the end point and flagging them is better than dropping them.
 
 ## 2. Data process & pipeline
+Two steps turn the 334 CSV files into one cleaned event table: `python -m src.ingest` (about 8 min) and
+`python -m src.preprocess` (about 21 min). **Nothing is deleted**: every raw row stays in `events.parquet` and gets
+boolean `flag_*` columns, and each downstream table states which flags it excludes. All thresholds are in `src/config.py`.
+
 ### 2.1 Parsing & cleaning (delimiter, encoding, decimals, dates)
+- **Files.** The folder name gives the month and year (French month names, accents ignored), the file name the day.
+  334 files, 0 warnings (no unparseable name, no name/folder mismatch, no two files for the same day). Missing days are
+  listed in `coverage_calendar.parquet` (62 days, section 2.5).
+- **Encoding.** Files are read as `utf-8-sig` with a `cp1252` fallback; all 334 decode as UTF-8 (150 of them start with
+  a byte-order mark).
+- **Header, delimiter, decimals.** The header row is found by its first column name (`EventDescription`), so Excel title
+  rows would be skipped; none of the 334 files has any. The delimiter is detected per file from the header: `,` in 184
+  files, `;` in 150. A decimal comma is looked for in `;` files; all 334 use a decimal point. Two schemas exist: 332 files
+  with the 9 documented columns and 2 with an extra `EventType` (kept, unused).
+- **Dates.** Parsed with the explicit format `%d/%m/%Y %H:%M:%S` (day first, confirmed in section 1): 0 start dates and
+  0 non-null end dates fail. `TotalDuration` is parsed as `H:MM:SS` with hours allowed beyond 24 (0 failures).
+- **Coordinates.** `"lon , lat"` strings are read first number first (longitude), accepting `,` or `;` between the
+  numbers, a decimal comma and scientific notation (Excel writes e.g. `8E-05`): 0 non-null values fail. If a pair falls
+  outside a rough Algeria box (lon -8.7 to 12.0, lat 19.0 to 37.2) but the swapped pair falls inside, it is swapped and
+  flagged (0 rows needed it).
+- **Location of an event.** The start position if valid, otherwise the end position, otherwise none: 12,710,639 rows
+  (78.88%) by start, 3,386,631 (21.02%) by end, 16,565 (0.10%) without a location. Falling back to the end point keeps
+  the long outages, whose start is missing far more often (section 1); `loc_source` records the choice, and the map
+  hover and the inspector show the share positioned from the end point.
+- **Derived fields.** Start-to-end displacement (haversine), implied speed (displacement / max(duration, 1 s)), H3 cells
+  at r5, r7 and r9, duration class (< 1 min, 1-5 min, 5-30 min, 30 min-2 h, > 2 h) and segment class (section 2.3).
+- **EventValue** is kept as a number but used nowhere in the core views (section 1); 0 rows reach 30%.
+
 ### 2.2 Midnight / multi-day events and cross-file duplicates
+- **Which file holds an event.** The start date equals the file date for all 16,113,835 rows (0 exceptions, checked by
+  `src.preprocess`): a file holds the events that *start* that day, and an event that continues after midnight is not
+  repeated in the next file. Cross-file duplicates therefore cannot occur, and none was found.
+- **Midnight and multi-day events.** 2,500 events cross midnight, 44 span three calendar days or more, the longest
+  lasts 765 hours (about 32 days). Their duration is `TotalDuration`; it disagrees with end - start only in a handful of
+  rows (flagged in section 2.3: 3 with the end before the start, 2 more than 60 s apart). For time charts the event is **split by clock hour**
+  (`hourly.parquet`, section 2.4): its outage minutes go to the hours and days it actually covers, while it is counted
+  once, at its start hour. A 765-hour event thus adds minutes to every day it spans but one event to its first day.
+- **Open events.** 107 events have no end and no duration (`flag_open_event`): they count as events but have no
+  duration, no hour split beyond their start hour and no duration class.
+- **Duplicates.** A row is a duplicate when start, end, both coordinates, duration and EventValue are all identical to
+  an earlier row (`flag_duplicate`, the first copy is kept): 884 rows (0.005%), all inside a single file. Timestamps alone
+  are not enough: 162,231 rows share only their start and end times with another row, which is normal for a fleet in
+  which different vehicles lose signal at the same moment (section 1).
+
 ### 2.3 GPS anomaly rules
+Each rule is a flag; counts are rows of `events.parquet` (16,113,835).
+
+| flag | rule | rows |
+|---|---|---|
+| `flag_speed_gt_max` | implied speed above 200 km/h (`MAX_SPEED_KMH`) | 38,997 |
+| `flag_outside_bbox` | a coordinate outside Algeria and not fixable by swapping | 12 |
+| `flag_end_before_start` | end timestamp before the start | 3 |
+| `flag_duration_mismatch` | abs(TotalDuration - (end - start)) above 60 s | 2 |
+| `flag_zero_coords` | a (0, 0) coordinate | 0 |
+| `flag_swapped_latlon` | latitude first, fixed by swapping | 0 |
+| `flag_value_ge_30` | EventValue of 30 or more (contradicts the trigger) | 0 |
+| `flag_missing_coords` | start or end coordinate missing (informative, not an error) | 3,403,491 |
+| `flag_no_location` | no usable coordinate at all | 16,565 |
+
+- **Why 200 km/h.** Among events with both coordinates the implied speed has median 13.5 km/h, p90 52.5, p99 107 and
+  p99.9 11,048 km/h. 200 km/h is above any plausible road speed, and the tail beyond it consists of position jumps of
+  tens of kilometres in seconds (section 4.2 lists the most extreme). Durations shorter than 1 s are counted as 1 s.
+- **Anomalous events.** An event with any of the first six flags gets `segment_class = anomalous`: 39,012 rows (0.24%).
+  They stay in the counts (each cell reports its `anomaly_share`), are drawn as white rings on their own layer, and
+  "Hide anomalous" removes them from every view (section 3.6).
+- **Segment classes** (`segment_class`, priority order): anomalous; else `unknown` if displacement or duration is missing
+  (3,403,489 rows, 21.12%); else `stationary` if start and end are less than 250 m apart (`STATIONARY_MAX_M`; 5,813,672,
+  36.08%); else `mobile_brief` if the drop lasted less than 5 min (`MOBILE_BRIEF_MAX_S`; 4,799,814, 29.79%); else
+  `mobile_long` (2,057,848, 12.77%). The median displacement is 301 m, so 250 m separates "did not move" from movement
+  while tolerating GPS jitter. (Shares over the analysis set of section 2.4 differ slightly: 35.8 / 30.0 / 12.8 / 21.1 /
+  0.24%.)
+- **Repeated-coordinate hotspots (depots, stuck GPS).** A coordinate rounded to 5 decimals (about 1 m) is a hotspot when
+  it has at least 1,000 events (`HOTSPOT_MIN_EVENTS`), is seen on at least 30 distinct days (`HOTSPOT_MIN_DAYS`) and has
+  start and end less than 1 m apart in at least 90% of its events (`HOTSPOT_MIN_STUCK_SHARE`). 11 coordinates
+  qualify, the same 11 stuck coordinates as in section 1 (2,692 to 15,080 events, 55 to 306 days, 99.3 to 100% stuck; no
+  other coordinate reaches 1,000 events), 90,638 events in all (`flag_hotspot`, list in `hotspots.parquet`). A real
+  dead zone does not return the same coordinate to the metre, with the vehicle not moving, on that many days. These
+  events are excluded from the analysis set and drawn as white depot dots.
 ### 2.4 H3 resolutions & aggregation choices
 `python -m src.aggregate` (about 30 s) reads `events.parquet` and writes the files the dashboard will use. Reconciliation checks run at the end of every run and all pass: hourly rows flagged as an event's start hour = 16,112,951 = non-duplicate events; hourly minutes 56,876,332.0 vs sum of durations 56,876,331.9 min; each cell table sums to the 16,005,748 located analysis events.
 

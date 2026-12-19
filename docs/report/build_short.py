@@ -5,7 +5,7 @@ Then:   tectonic docs/report/report.tex      (or: cd docs/report && pdflatex rep
 
 The Markdown file is the single source: the text is copied, never rewritten, so both formats say the same thing.
 The converter handles only what REPORT_short.md uses:
-  - a header block (title line "# ...", then subtitle, team, members, date and repository lines) -> text-only cover page,
+  - a header block (title line "# ...", then subtitle, team, date and repository lines) -> text-only cover page,
     then a table of contents page;
   - "## N. Title" / "### N.M Title" headings (LaTeX numbers them itself; the numbers in the Markdown must match);
   - paragraphs, "- " bullet lists, "1. " numbered lists, pipe tables (-> xltabular, header repeated on every page);
@@ -244,15 +244,14 @@ PREAMBLE = r"""\documentclass[10pt,a4paper]{article}
 
 
 def cover(title: str, lines: list[str]) -> str:
-    if len(lines) != 5:
-        fail(f"header block must have 5 lines (subtitle, team, members, date, repository), found {len(lines)}: {lines}")
-    sub, team, members, date, repo = lines
+    if len(lines) != 4:
+        fail(f"header block must have 4 lines (subtitle, team, date, repository), found {len(lines)}: {lines}")
+    sub, team, date, repo = lines
     team = re.sub(r"^Team:?\s*", "", team).replace("**", "")
     return ("\\pagenumbering{Alph}\n\\begin{titlepage}\n\\centering\n\\vspace*{5cm}\n"
             rf"{{\Huge\bfseries {inline(title)}\par}}" "\n\\vspace{0.8cm}\n"
             rf"{{\large {inline(sub.replace('**', ''))}\par}}" "\n\\vspace{2.2cm}\n"
-            r"{\large Team\par}" "\n\\vspace{0.2cm}\n" rf"{{\fontsize{{34}}{{40}}\selectfont {inline(team)}\par}}" "\n\\vspace{1.2cm}\n"
-            rf"{{\large {inline(members)}\par}}" "\n\\vfill\n"
+            r"{\large Team\par}" "\n\\vspace{0.2cm}\n" rf"{{\fontsize{{34}}{{40}}\selectfont {inline(team)}\par}}" "\n\\vfill\n"
             rf"{{\large {inline(date)}\par}}" "\n\\vspace{0.3cm}\n"
             rf"{{{inline(repo)}\par}}" "\n\\vspace*{1cm}\n\\end{titlepage}\n"
             "\\pagenumbering{roman}\n\\tableofcontents\n\\clearpage\n\\pagenumbering{arabic}\n")
